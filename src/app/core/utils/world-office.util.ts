@@ -58,16 +58,69 @@ export function conceptoCombinado(formas: string[]): string | null {
 
 interface FilaConOrden extends CajaRecord { _orden: number }
 
+/** Llave de un documento de Medifolios para cruzarlo: «COPG-1567» (mayúsculas, sin espacios). */
+const llaveFactura = (prefijo: string, numero: string | number): string => `${up(prefijo).replace(/\s+/g, '')}-${String(numero).trim()}`;
+
+/**
+ * Facturas que abona un recibo de deuda, en el orden en que aparecen y sin repetir: el reporte de
+ * caja las trae en ITEMS como «ABONO DOCUMENTO COPG-6141», una por línea, y repite el mismo texto
+ * en cada fila del recibo (una fila por forma de pago).
+ */
+export function facturasAbonadas(filas: Pick<CajaRecord, 'items' | 'itemsRaw'>[]): { prefijo: string; numero: string; llave: string }[] {
+  const vistas = new Map<string, { prefijo: string; numero: string; llave: string }>();
+  for (const f of filas) {
+    const texto = f.itemsRaw !== undefined && f.itemsRaw !== null && f.itemsRaw !== '' ? f.itemsRaw : f.items;
+    for (const m of String(texto || '').matchAll(/ABONO\s+DOCUMENTO\s+([A-Z]+(?:-[A-Z])?)-?(\d+)/gi)) {
+      const ref = { prefijo: up(m[1]), numero: m[2], llave: llaveFactura(m[1], m[2]) };
+      if (!vistas.has(ref.llave)) vistas.set(ref.llave, ref);
+    }
+  }
+  return [...vistas.values()];
+}
+
+/**
+ * Lo que quedó a CRÉDITO-DEUDA en cada factura (R, COPG, COPL, LA…), sin anulados: es la deuda del
+ * paciente con esa factura y, por lo tanto, lo que un recibo de abono le aplica cuando la paga.
+ * `referencia` = un reporte de caja anterior (opcional), para facturas emitidas antes del reporte
+ * cargado; si una factura está en los dos, manda el reporte cargado (no se suma dos veces).
+ */
+export function creditosPorFactura(caja: CajaRecord[], referencia: CajaRecord[] = []): Map<string, number> {
+  const leer = (filas: CajaRecord[]) => {
+    const m = new Map<string, number>();
+    for (const f of filas) {
+      if (up(f.estado) === 'A' || normalizarFormaPago(f.formaPago) !== FP.CREDITO) continue;
+      const pre = prefijoDocumento(f.documento);
+      if (WO_CONFIG.prefijosReciboDeuda.includes(pre)) continue;
+      const num = String(f.documento).match(/(\d+)\s*$/);
+      if (!pre || !num) continue;
+      const k = llaveFactura(pre, num[1]);
+      m.set(k, (m.get(k) || 0) + (Number(f.valor) || 0));
+    }
+    return m;
+  };
+  const out = leer(caja);
+  for (const [k, v] of leer(referencia)) if (!out.has(k)) out.set(k, v);
+  return out;
+}
+
 /**
  * Entrada: registros normalizados de CAJA (AppStateService.caja()).
  * Salida: facturas, recibos, excluidos y excepciones + controles de revisoría.
  */
-export function prepararDocumentos(caja: CajaRecord[]): PreparacionWO {
+export function prepararDocumentos(caja: CajaRecord[], cajaReferencia: CajaRecord[] = []): PreparacionWO {
   const facturas: FacturaWO[] = [];
   const recibos: ReciboWO[] = [];
   const excluidos: ExcluidoWO[] = [];
   const excepciones: ExcepcionWO[] = [];
   let totalCaja = 0;
+  // Recibos que abonan a varias facturas: el valor de cada abono sale de lo que quedó a crédito en
+  // la factura, menos lo que ya le abonaron recibos anteriores de este mismo reporte.
+  const creditos = creditosPorFactura(caja, cajaReferencia);
+  const abonado = new Map<string, number>();
+  /** Factura → recibo con abono parcial que dejó su saldo sin conocer. */
+  const saldoDesconocido = new Map<string, string>();
+  const saldo = (llave: string): number | null =>
+    !creditos.has(llave) || saldoDesconocido.has(llave) ? null : Math.round((creditos.get(llave)! - (abonado.get(llave) || 0)) * 100) / 100;
   const porDoc = new Map<string, FilaConOrden[]>();
 
   caja.forEach((r, i) => {
@@ -159,26 +212,64 @@ export function prepararDocumentos(caja: CajaRecord[]): PreparacionWO {
       if (sinCuenta.length) { excepcion('Forma de pago sin cuenta débito en CUENTAS Y CONCEPTOS: ' + sinCuenta.join(', ')); continue; }
       const centroCosto = centroDe(base.entidad);
       if (!centroCosto) base.avisos.push('Entidad sin centro de costos: los asientos van sin centro');
-      let abonaA = '';
+      // Un recibo puede abonar a VARIAS facturas: UN crédito por factura, cada uno con su «Abona A».
+      let abonos: { abonaA: string; valor: number }[] = [];
       if (esDeuda) {
-        // «ABONO DOCUMENTO R-15832» → «FV R 15832» (formato de la columna «Abona A»: tipo, prefijo y número).
-        const texto = r0.itemsRaw !== undefined && r0.itemsRaw !== null && r0.itemsRaw !== '' ? r0.itemsRaw : r0.items;
-        const ref = String(texto || '').match(/ABONO\s+DOCUMENTO\s+([A-Z]+(?:-[A-Z])?)-?(\d+)/i);
-        if (!ref) { excepcion('Abono a deuda sin «ABONO DOCUMENTO <prefijo>-<número>» en ITEMS: no se sabe qué factura abona'); continue; }
-        const preRef = up(ref[1]);
-        abonaA = `FV ${WO_CONFIG.prefijoWO[preRef] || preRef} ${ref[2]}`;
+        const refs = facturasAbonadas(filas);
+        if (!refs.length) { excepcion('Abono a deuda sin «ABONO DOCUMENTO <prefijo>-<número>» en ITEMS: no se sabe qué factura abona'); continue; }
+        // «ABONO DOCUMENTO R-15832» → «FV R 15832» (formato de la columna «Abona A»: tipo, prefijo y número originales).
+        const abonaDe = (r: { prefijo: string; numero: string }) => `FV ${WO_CONFIG.prefijoWO[r.prefijo] || r.prefijo} ${r.numero}`;
+        if (refs.length === 1) {
+          abonos = [{ abonaA: abonaDe(refs[0]), valor }];
+          abonado.set(refs[0].llave, (abonado.get(refs[0].llave) || 0) + valor);
+        } else {
+          const saldos = refs.map((r) => saldo(r.llave));
+          const listado = refs.map((r, i) => `${r.llave} ${saldos[i] === null ? '(sin dato)' : fmtCOP(saldos[i]!)}`).join(', ');
+          const faltan = refs.filter((_, i) => saldos[i] === null)
+            .map((r) => (saldoDesconocido.has(r.llave) ? `${r.llave} (su saldo depende del abono parcial ${saldoDesconocido.get(r.llave)})` : r.llave));
+          // Sin el valor de cada factura no se reparte: nunca se inventa ni se divide en partes iguales.
+          if (faltan.length) {
+            refs.forEach((r) => { if (!saldoDesconocido.has(r.llave)) saldoDesconocido.set(r.llave, doc); });
+            excepcion(`Abona ${refs.length} facturas (${listado}) y no se encontró lo que quedó a crédito en ${faltan.join(', ')}. `
+              + 'Carga en «Reporte de caja anterior» el reporte de la fecha de esas facturas, o reparte el valor con contabilidad.');
+            continue;
+          }
+          const suma = saldos.reduce<number>((t, x) => t + (x ?? 0), 0);
+          if (Math.abs(suma - valor) >= 1) {
+            refs.forEach((r) => { if (!saldoDesconocido.has(r.llave)) saldoDesconocido.set(r.llave, doc); });
+            excepcion(`Abona ${refs.length} facturas (${listado}): suman ${fmtCOP(suma)} y el recibo es de ${fmtCOP(valor)} `
+              + `(diferencia ${fmtCOP(valor - suma)}). Es un abono parcial o hay abonos anteriores: no se reparte automáticamente.`);
+            continue;
+          }
+          refs.forEach((r, i) => abonado.set(r.llave, (abonado.get(r.llave) || 0) + saldos[i]!));
+          abonos = refs.map((r, i) => ({ abonaA: abonaDe(r), valor: saldos[i]! })).filter((a) => Math.round(a.valor) !== 0);
+          base.avisos.push(`Abona ${abonos.length} facturas: ` + abonos.map((a) => `${a.abonaA} ${fmtCOP(a.valor)}`).join(', '));
+        }
       }
+      const abonaA = abonos.map((a) => a.abonaA).join(', ');
       // El documento va en el concepto con el prefijo de World Office, como lo registra contabilidad
       // («PAGO DEUDA RCLA-2247»): deja rastro en WO y permite detectar duplicados.
       const docWO = base.numero !== null ? `${base.prefijoWO}-${base.numero}` : doc;
       const concepto = `${esAnticipo ? WO_CONFIG.conceptoReciboAnticipo : WO_CONFIG.conceptoReciboDeuda} ${docWO}`;
-      const asientos: Asiento[] = filas.filter((f) => Math.round(Number(f.valor) || 0) !== 0).map((f) => {
+      // DÉBITO: el total del recibo, en UN solo movimiento por forma de pago (cada forma tiene su cuenta
+      // de caja o banco). Con una sola forma de pago es un único débito por el total, aunque abone a varias facturas.
+      const porForma = new Map<string, number>();
+      filas.forEach((f) => {
         const fc = normalizarFormaPago(f.formaPago);
-        return { naturaleza: 'D', cuenta: WO_CONFIG.cuentaDebitoPorForma[fc], valor: Number(f.valor) || 0, forma: fc };
+        porForma.set(fc, (porForma.get(fc) || 0) + (Number(f.valor) || 0));
       });
+      const asientos: Asiento[] = [...porForma].filter(([, v]) => Math.round(v) !== 0)
+        .map(([fc, v]) => ({ naturaleza: 'D', cuenta: WO_CONFIG.cuentaDebitoPorForma[fc], valor: v, forma: fc }));
       const sinFormaContable = [...new Set(asientos.filter((a) => a.forma && !WO_CONFIG.formaPagoContable[a.forma]).map((a) => a.forma!))];
       if (sinFormaContable.length) base.avisos.push(`Falta definir la forma de pago contable de ${sinFormaContable.join(', ')} (WO_CONFIG.formaPagoContable): la plantilla de recibos la exige`);
-      asientos.push({ naturaleza: 'C', cuenta: esAnticipo ? WO_CONFIG.cuentaCreditoAnticipo : WO_CONFIG.cuentaCreditoDeuda, valor, ...(abonaA ? { abonaA } : {}) });
+      // CRÉDITOS: uno por factura abonada (deuda) o uno al anticipo.
+      const cuentaCredito = esAnticipo ? WO_CONFIG.cuentaCreditoAnticipo : WO_CONFIG.cuentaCreditoDeuda;
+      if (esAnticipo) asientos.push({ naturaleza: 'C', cuenta: cuentaCredito, valor });
+      else abonos.forEach((a) => asientos.push({ naturaleza: 'C', cuenta: cuentaCredito, valor: a.valor, abonaA: a.abonaA }));
+      // Cuadre del recibo antes de dejarlo pasar a la plantilla: débitos = créditos.
+      const tD = asientos.filter((a) => a.naturaleza === 'D').reduce((t, a) => t + a.valor, 0);
+      const tC = asientos.filter((a) => a.naturaleza === 'C').reduce((t, a) => t + a.valor, 0);
+      if (Math.abs(tD - tC) >= 1) { excepcion(`Débitos ${fmtCOP(tD)} ≠ créditos ${fmtCOP(tC)} (diferencia ${fmtCOP(tD - tC)}): no se genera para no descuadrar World Office`); continue; }
       const envioAPI = esAnticipo || WO_CONFIG.recibosDeudaPorAPI;
       if (!envioAPI) base.avisos.push(`Abono a ${abonaA}: va en la plantilla Excel (cruce «Abona A»), no por la API`);
       recibos.push({ ...base, envioAPI, tipo: 'RC', clase: esAnticipo ? 'ANTICIPO' : 'PAGO DE DEUDA', concepto, centroCosto, abonaA, asientos });
@@ -219,6 +310,20 @@ export function controles(p: PreparacionWO): ControlRevisoria[] {
   c.push({
     control: 'Recibos: débitos = créditos', ok: !desc.length,
     detalle: desc.length ? 'Descuadrados: ' + desc.map((r) => r.documento).join(', ') : `${p.recibos.length} recibos por ${fmtCOP(vR)}`,
+  });
+  // Abonos a deuda: UN crédito por factura abonada (con su «Abona A», sin repetir) y un débito por forma de pago.
+  const deuda = p.recibos.filter((r) => r.clase === 'PAGO DE DEUDA');
+  const malRepartidos = deuda.filter((r) => {
+    const cr = r.asientos.filter((a) => a.naturaleza === 'C');
+    const db = r.asientos.filter((a) => a.naturaleza === 'D');
+    const refs = cr.map((a) => a.abonaA || '');
+    return !cr.length || refs.some((x) => !x) || new Set(refs).size !== refs.length || new Set(db.map((a) => a.forma)).size !== db.length;
+  });
+  const varias = deuda.filter((r) => r.asientos.filter((a) => a.naturaleza === 'C').length > 1);
+  c.push({
+    control: 'Abonos a deuda: un crédito por factura abonada', ok: !malRepartidos.length,
+    detalle: malRepartidos.length ? 'Revisar: ' + malRepartidos.map((r) => r.documento).join(', ')
+      : `${deuda.length} recibos de abono · ${varias.length} reparten el pago entre varias facturas`,
   });
   const vX = suma(p.excluidos, (x) => x.valor), vE = suma(p.excepciones, (x) => x.valor);
   c.push({

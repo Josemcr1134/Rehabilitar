@@ -2,6 +2,8 @@ import { JsonPipe } from '@angular/common';
 import { Component, computed, inject, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
 import { AppStateService } from '../../core/services/app-state.service';
+import { FileLoaderService } from '../../core/services/file-loader.service';
+import { CajaRecord } from '../../core/models/records.model';
 import { fechaLocal, operacionDe, WorldOfficeService } from '../../core/services/world-office.service';
 import { CENTROS, FacturaWO, ReciboWO, TABLA_A, WO_CONFIG } from '../../core/models/world-office.model';
 import { fmtCOP, key, prepararDocumentos } from '../../core/utils/world-office.util';
@@ -24,6 +26,10 @@ type DocumentoWO = FacturaWO | ReciboWO;
 export class WorldOffice {
   readonly appState = inject(AppStateService);
   readonly wo = inject(WorldOfficeService);
+  private readonly fileLoader = inject(FileLoaderService);
+  /** Reporte de caja anterior (opcional): solo para saber lo que quedó a crédito en facturas de días anteriores. */
+  readonly cajaReferencia = signal<CajaRecord[]>([]);
+  readonly cajaReferenciaInfo = signal('');
   readonly fmtCOP = fmtCOP;
 
   /** Clave de acceso de la aplicación (APP_ACCESS_KEY). El token de World Office NO pasa por el navegador. */
@@ -109,12 +115,28 @@ export class WorldOffice {
   }
 
   preparar() {
-    const p = prepararDocumentos(this.caja() || []);
+    const p = prepararDocumentos(this.caja() || [], this.cajaReferencia());
     this.wo.prep.set(p);
     this.wo.pacientesNuevos.set(null);
     this.deseleccionados.set(new Set());
     this.mensaje.set(`Listo: ${p.facturas.length} facturas y ${p.recibos.length} recibos. ${this.cat() ? 'Puedes simular.' : 'Conecta con World Office para simular o enviar.'}`);
   }
+
+  /** Carga el reporte de caja anterior (no reemplaza el reporte cargado arriba). */
+  async onCajaReferencia(ev: Event) {
+    const input = ev.target as HTMLInputElement;
+    const f = input.files && input.files[0];
+    if (!f) return;
+    try {
+      const r = await this.fileLoader.leerCajaReferencia(f);
+      this.cajaReferencia.set(r.registros);
+      this.cajaReferenciaInfo.set(r.mensaje + ' Vuelve a «Preparar documentos».');
+    } catch (e) {
+      this.cajaReferenciaInfo.set(`No se pudo leer «${f.name}»: ` + (e instanceof Error ? e.message : String(e)));
+    } finally { input.value = ''; }
+  }
+
+  quitarCajaReferencia() { this.cajaReferencia.set([]); this.cajaReferenciaInfo.set(''); }
 
   async conectar() {
     this.bloqueado.set(true);

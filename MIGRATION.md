@@ -336,3 +336,19 @@ Cambios de comportamiento que impone la V2 (decisiones tomadas, revisar con cont
 - **Token rechazado:** si World Office responde 401, la app dice que el token fue rechazado (y ya no que la
   clave de la app es incorrecta).
 - Pendiente de probar contra la cuenta real: catálogos, una factura y un recibo en modo Simular; luego uno real.
+
+## Recibos de abono que pagan varias facturas (paso 24, 2026-12-07)
+
+En el reporte de caja, un RCR-A / RCL-A que paga varias facturas trae UNA fila por forma de pago con el
+valor total y, en ITEMS, una línea «ABONO DOCUMENTO <prefijo>-<número>» por factura. El aplicativo tomaba
+solo la primera factura y le acreditaba el total. Ahora (`prepararDocumentos` en `world-office.util.ts`):
+- **Débito:** el total del recibo en un solo movimiento por forma de pago (una forma → un débito).
+- **Créditos:** uno por factura, cuenta 13050501, con su «Abona A» («FV COPG 1567»). El valor de cada uno
+  es lo que quedó a CRÉDITO-DEUDA en esa factura menos lo que ya le abonaron recibos anteriores del reporte.
+- Si falta el crédito de alguna factura o las facturas no suman el valor del recibo (abono parcial), el
+  recibo queda como excepción con el detalle: nunca se reparte en partes iguales ni se inventa un valor.
+- «Reporte de caja anterior» (opcional, página World Office): un reporte de caja de fechas pasadas solo
+  para leer esos créditos; no reemplaza el reporte cargado.
+- Control nuevo: «Abonos a deuda: un crédito por factura abonada». La plantilla no cambia: las filas
+  adicionales van en «Detalles Contables» con las mismas columnas.
+

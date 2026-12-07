@@ -44,7 +44,9 @@ export function classifyCaja(rec: { formaPago: string; estado: string; id: strin
  * «TARJETA DE CREDITO» no termine clasificada como cartera.
  */
 export function normalizarFormaPago(txt: string): string {
-  const f = up(txt).replace(/\s+/g, ' ').trim();
+  // «PAGO DE DEUDA EFECTIVO / TARJETA / TRANSF…» (recibos RCR-A, RCL-A): «DEUDA» dice QUÉ se paga, no CÓMO;
+  // la forma de pago es lo que sigue. Sin esto, «PAGO DE DEUDA EFECTIVO» se leía como CRÉDITO-DEUDA.
+  const f = up(txt).replace(/\s+/g, ' ').trim().replace(/^PAGO DE DEUDA\s+(?=\S)/, '');
   if (!f) return '';
   if (/AJUSTE/.test(f)) return FP.AJUSTE;
   if (/SIN\s*VALOR/.test(f)) return FP.SIN_VALOR;

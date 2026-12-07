@@ -127,4 +127,30 @@ describe('Plantillas oficiales de World Office', () => {
     const cambiada = await plantillaSimulada({ ...COLUMNAS_RECIBO, 'Encabezados': ['Empresa *', 'Prefijo', 'Otra columna'] });
     await expect(llenarPlantillaRecibo(cambiada, [])).rejects.toThrow(/La plantilla de World Office cambió/);
   });
+
+  it('un recibo que abona a 3 facturas sale con 1 débito y 3 créditos, cada uno con su «Abona A», en las mismas columnas', async () => {
+    const caja = [
+      fila({ documento: 'COPG-1567', id: '777', entidad: 'COOMEVA MEDICINA PREPAGADA SA 2024', formaPago: 'CREDITO-DEUDA', valor: 15900, itemsRaw: 'FISIOTERAPIA COOMEVA TAR 31.500 PAC 15.900 ENT 15.600' }),
+      fila({ documento: 'COPG-1743', id: '777', entidad: 'COOMEVA MEDICINA PREPAGADA SA 2024', formaPago: 'CREDITO-DEUDA', valor: 34100, itemsRaw: 'FISIOTERAPIA COOMEVA TAR 50.000 PAC 34.100 ENT 15.900' }),
+      fila({ documento: 'COPG-1800', id: '777', entidad: 'COOMEVA MEDICINA PREPAGADA SA 2024', formaPago: 'CREDITO-DEUDA', valor: 50000, itemsRaw: 'FISIOTERAPIA COOMEVA TAR 70.000 PAC 50.000 ENT 20.000' }),
+      fila({ documento: 'RCR-A-20', id: '777', entidad: 'COOMEVA MEDICINA PREPAGADA SA 2024', formaPago: 'PAGO DE DEUDA EFECTIVO', valor: 100000,
+        itemsRaw: 'ABONO DOCUMENTO COPG-1567\nABONO DOCUMENTO COPG-1743\nABONO DOCUMENTO COPG-1800' }),
+    ];
+    const p = prepararDocumentos(caja);
+    const plantilla = await plantillaSimulada(COLUMNAS_RECIBO);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(await llenarPlantillaRecibo(plantilla, p.recibos));
+    const det = wb.getWorksheet('Detalles Contables')!;
+    expect((det.getRow(1).values as unknown[]).slice(1)).toEqual(COLUMNAS_RECIBO['Detalles Contables']);
+    const rc = filas(det).filter((r) => r[2] === 20);
+    expect(p.excepciones.map((e) => e.motivo)).toEqual([]);
+    // Columnas: 4 cuenta · 7 Débito* · 8 Crédito* · 9 Abona A · 10 Abona a Documento · 16 Forma de Pago
+    expect(rc.map((r) => [r[3], r[6] ?? null, r[7] ?? null, r[8] ?? null, r[9] ?? null, r[15] ?? null])).toEqual([
+      [11050503, 100000, null, null, null, 'Efectivo'],
+      [13050501, null, 15900, 'FV COPG 1567', null, null],
+      [13050501, null, 34100, 'FV COPG 1743', null, null],
+      [13050501, null, 50000, 'FV COPG 1800', null, null],
+    ]);
+    expect(wb.worksheets.map((w) => w.name)).toEqual(['Encabezados', 'Detalles Contables', 'Listas']);
+  });
 });

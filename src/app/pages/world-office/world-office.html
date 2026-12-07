@@ -44,6 +44,18 @@
     }
   </div>
 
+  <div class="field" style="margin-top:12px;">
+    <label>Reporte de caja anterior (opcional)</label>
+    <input type="file" accept=".xlsx,.xls" (change)="onCajaReferencia($event)" />
+    <p class="hint">
+      Para recibos que abonan a varias facturas (RCR-A, RCL-A): el valor que va a cada factura es lo que quedó a
+      crédito en ella. Si esas facturas son de días anteriores, sube aquí el reporte de caja de esas fechas
+      (no reemplaza el reporte cargado arriba). Sin ese dato el recibo queda como excepción: nunca se reparte a ojo.
+      @if (cajaReferencia().length) { <button class="btn-outline btn-small" (click)="quitarCajaReferencia()">Quitar</button> }
+    </p>
+    @if (cajaReferenciaInfo()) { <p class="hint">{{ cajaReferenciaInfo() }}</p> }
+  </div>
+
   <div class="filters" style="margin-top:12px;">
     <label style="margin:0;display:flex;align-items:center;gap:6px;text-transform:none;font-size:12px;">
       <input type="checkbox" style="width:auto;" [checked]="contabilizar()" (change)="contabilizar.set($any($event.target).checked)" />

@@ -1,5 +1,5 @@
 import { Injectable, inject } from '@angular/core';
-import { RawRow, TipoFuente } from '../models/records.model';
+import { CajaRecord, RawRow, TipoFuente } from '../models/records.model';
 import { SCHEMAS } from '../models/schemas.model';
 import { scoreSchema } from '../utils/normalizacion.util';
 import { buildRecordsFromJson, normalizeAgenda, normalizeCaja, normalizeConsumo } from '../utils/build-records.util';
@@ -33,6 +33,17 @@ export class FileLoaderService {
     }
     const resultado = this.normalizarYGuardar(tipo, archivo.headers, archivo.objetos, 'Excel', archivo);
     return { ...resultado, mensaje: `Hoja «${archivo.hoja}», encabezados en la fila ${archivo.filaEnc}. ${resultado.mensaje}` };
+  }
+
+  /**
+   * Lee un reporte de CAJA SIN reemplazar el que está cargado en la app. Lo usa World Office para
+   * saber cuánto quedó a crédito en facturas emitidas antes del reporte del día (recibos que abonan
+   * a varias facturas).
+   */
+  async leerCajaReferencia(file: File): Promise<{ registros: CajaRecord[]; mensaje: string }> {
+    const archivo = await this.excelImport.cargar('CAJA', file);
+    const registros = normalizeCaja(buildRecordsFromJson('CAJA', archivo.headers, archivo.objetos));
+    return { registros, mensaje: `«${file.name}»: ${registros.length} movimientos de caja leídos (solo para saldos de facturas).` };
   }
 
   /**
