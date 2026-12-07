@@ -352,3 +352,20 @@ solo la primera factura y le acreditaba el total. Ahora (`prepararDocumentos` en
 - Control nuevo: «Abonos a deuda: un crédito por factura abonada». La plantilla no cambia: las filas
   adicionales van en «Detalles Contables» con las mismas columnas.
 
+## Montaje manual en World Office (paso 25, 2026-12-07)
+
+Lo que antes se mostraba como «Excepciones» ahora es **Montaje manual**: los movimientos del reporte de caja
+que no entraron en la plantilla de facturas ni en la de recibos, para montarlos a mano en World Office.
+- `world-office-montaje.util.ts`: `movimientosMontajeManual()` arma un renglón por movimiento (fila del
+  reporte) de cada documento que no entró, DESPUÉS de las plantillas, y descarta toda fila que ya esté en
+  una FV o un RC. Los movimientos en $0 de un mismo documento se resumen en su renglón con valor.
+  `tipoMovimientoManual()` clasifica con la lista `REGLAS_TIPO_MANUAL` (para un tipo nuevo, una regla nueva;
+  lo que no coincide queda con su forma de pago original). `explicarMotivo()` dice en palabras sencillas por
+  qué no entró. `generarExcelMontajeManual()` crea «Montaje_Manual_World_Office_<fecha>.xlsx» con las hojas
+  «Montaje Manual», «Resumen» (por tipo y cuadre del reporte) y «No se cargan» (excluidos, referencia).
+- Cada documento guarda `filasOrigen` (qué filas del reporte lo forman). Control nuevo: «Cada movimiento en
+  un solo lugar (FV, RC, montaje manual o no se carga)»: ninguno repetido ni perdido.
+- Página World Office: sección «Montaje manual en World Office» con el resumen por tipo, el total, el botón
+  «DESCARGAR EXCEL DE MONTAJE MANUAL» y el detalle de por qué no entró cada movimiento. «⬇ Plantillas
+  oficiales» descarga también este Excel. Las plantillas oficiales de FV y RC no cambian.
+

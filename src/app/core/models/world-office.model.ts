@@ -172,6 +172,8 @@ interface DocumentoBase {
   avisos: string[];
   /** false = no se envía por la API; solo va en la plantilla Excel (ej. abonos a deuda). */
   envioAPI: boolean;
+  /** Posición (0, 1, 2…) de cada movimiento del reporte de caja que forma este documento: trazabilidad y control de duplicados. */
+  filasOrigen?: number[];
 }
 
 export interface FacturaWO extends DocumentoBase {
@@ -201,11 +203,47 @@ export interface ExcepcionWO extends DocumentoBase { motivo: string }
 
 export interface ControlRevisoria { control: string; ok: boolean; detalle: string }
 
+/**
+ * Un movimiento del reporte de caja que NO entró en la plantilla de facturas ni en la de recibos
+ * y que hay que montar a mano en World Office (antes «excepción»). Todo sale del reporte original.
+ */
+export interface MovimientoManual {
+  /** Clasificación para agrupar el trabajo manual (Transferencias facturación, Anticipo descuento, …). */
+  tipo: string;
+  fecha: string;
+  fechaRegistro: string;
+  documento: string;
+  prefijo: string;
+  numero: number | null;
+  empresa: string;
+  cliente: string;
+  nombre: string;
+  entidad: string;
+  /** Forma de pago tal como viene en el reporte de caja. */
+  formaPago: string;
+  valor: number;
+  estado: string;
+  /** ITEMS del reporte: el concepto / servicio original. */
+  concepto: string;
+  /** Facturas que abona (recibos RCR-A / RCL-A), separadas por coma. */
+  facturasAbonadas: string;
+  /** Por qué no entró en la plantilla (motivo técnico del aplicativo). */
+  motivo: string;
+  /** El mismo motivo explicado en palabras sencillas. */
+  explicacion: string;
+  /** Posición del movimiento en el reporte de caja cargado (0, 1, 2…). */
+  fila: number;
+  /** Movimientos en $0 del mismo documento que se resumen en este renglón (no tienen nada que montar). */
+  filasEnCero: number[];
+}
+
 export interface PreparacionWO {
   facturas: FacturaWO[];
   recibos: ReciboWO[];
   excluidos: ExcluidoWO[];
   excepciones: ExcepcionWO[];
+  /** Movimientos de las excepciones, uno por fila del reporte, para montarlos a mano en World Office. */
+  montajeManual: MovimientoManual[];
   totalCaja: number;
   movimientos: number;
   controles: ControlRevisoria[];

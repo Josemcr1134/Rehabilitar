@@ -5,6 +5,7 @@ import { encontrarArrayObjetos } from '../utils/json.util';
 import { key } from '../utils/world-office.util';
 import { descargar } from '../utils/descargar.util';
 import { llenarPlantillaFactura, llenarPlantillaRecibo, RUTA_PLANTILLA_FACTURA, RUTA_PLANTILLA_RECIBO } from '../utils/world-office-plantillas.util';
+import { generarExcelMontajeManual } from '../utils/world-office-montaje.util';
 import {
   candidatosTerceros, completarCiudad, completarConCabecera, DocumentoConTercero, leerCiudades, llenarPlantillaTerceros, RUTA_PLANTILLA_TERCEROS, TerceroNuevo,
 } from '../utils/world-office-terceros.util';
@@ -664,6 +665,16 @@ export class WorldOfficeService {
       const buf = await llenarPlantillaRecibo(await leer(RUTA_PLANTILLA_RECIBO), p.recibos);
       descargar(new Blob([buf], { type: xlsx }), `PlantillaRecibosDeCaja_WO_${dia}.xlsx`);
     }
+    // Tercer archivo: lo que no entró en ninguna plantilla (solo con la preparación completa).
+    if (!docs && this.prep()?.montajeManual.length) await this.descargarMontajeManual();
+  }
+
+  /** «Montaje_Manual_World_Office.xlsx»: movimientos que hay que montar a mano (archivo propio, no es plantilla de WO). */
+  async descargarMontajeManual(): Promise<void> {
+    const p = this.prep(); if (!p) return;
+    const dia = (p.facturas[0] || p.recibos[0] || p.excepciones[0] || ({} as any)).fecha || new Date().toISOString().slice(0, 10);
+    const buf = await generarExcelMontajeManual(p);
+    descargar(new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), `Montaje_Manual_World_Office_${dia}.xlsx`);
   }
 
   /** Descarga la plantilla OFICIAL de notas de contabilidad llena con las notas dadas (un archivo por prefijo). */

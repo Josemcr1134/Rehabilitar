@@ -7,6 +7,7 @@ import { CajaRecord } from '../../core/models/records.model';
 import { fechaLocal, operacionDe, WorldOfficeService } from '../../core/services/world-office.service';
 import { CENTROS, FacturaWO, ReciboWO, TABLA_A, WO_CONFIG } from '../../core/models/world-office.model';
 import { fmtCOP, key, prepararDocumentos } from '../../core/utils/world-office.util';
+import { resumenMontajeManual } from '../../core/utils/world-office-montaje.util';
 import { TerceroNuevo, TIPOS_IDENTIFICACION, validarTercero } from '../../core/utils/world-office-terceros.util';
 
 type DocumentoWO = FacturaWO | ReciboWO;
@@ -78,6 +79,12 @@ export class WorldOffice {
   readonly sumRecibos = computed(() => fmtCOP((this.prep()?.recibos || []).reduce((s, x) => s + x.valor, 0)));
   readonly sumExcluidos = computed(() => fmtCOP((this.prep()?.excluidos || []).reduce((s, x) => s + x.valor, 0)));
   readonly sumExcepciones = computed(() => fmtCOP((this.prep()?.excepciones || []).reduce((s, x) => s + x.valor, 0)));
+  /** Montaje manual: movimientos que no entraron en ninguna plantilla, agrupados por tipo. */
+  readonly montaje = computed(() => this.prep()?.montajeManual || []);
+  readonly montajeResumen = computed(() => resumenMontajeManual(this.montaje()));
+  readonly montajeTotal = computed(() => fmtCOP(this.montaje().reduce((s, x) => s + x.valor, 0)));
+  readonly montajeDocs = computed(() => new Set(this.montaje().map((x) => x.documento)).size);
+  readonly verMontajeDetalle = signal(false);
 
   /** Documentos que solo se cargan con la plantilla Excel (p. ej. abonos a deuda mientras recibosDeudaPorAPI = false). */
   readonly soloPlantilla = computed(() => this.docsVisibles().filter((d) => !d.envioAPI).length);
@@ -275,8 +282,15 @@ export class WorldOffice {
   }
 
   async descargarPlantillas() {
-    try { await this.wo.descargarPlantillas(); this.mensaje.set('Plantillas oficiales de World Office descargadas.'); }
+    try {
+      await this.wo.descargarPlantillas();
+      this.mensaje.set('Plantillas oficiales de World Office descargadas' + (this.montaje().length ? ', junto con el Excel de montaje manual.' : '.'));
+    }
     catch (e) { this.mensaje.set('No se pudieron generar las plantillas: ' + (e instanceof Error ? e.message : String(e))); }
+  }
+  async descargarMontaje() {
+    try { await this.wo.descargarMontajeManual(); this.mensaje.set('Excel de montaje manual descargado.'); }
+    catch (e) { this.mensaje.set('No se pudo generar el Excel de montaje manual: ' + (e instanceof Error ? e.message : String(e))); }
   }
   descargarBitacora() { void this.wo.descargarBitacora(); }
   descargarHistorial() { void this.wo.descargarHistorial(); }

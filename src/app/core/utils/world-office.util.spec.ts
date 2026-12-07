@@ -1,5 +1,5 @@
 import { CajaRecord } from '../models/records.model';
-import { prepararDocumentos } from './world-office.util';
+import { prepararDocumentos, servicioDe } from './world-office.util';
 import { ReciboWO } from '../models/world-office.model';
 
 /** Fila de CAJA mínima con los defaults que no importan para estas pruebas. */
@@ -199,3 +199,24 @@ describe('prepararDocumentos — recibos que abonan a varias facturas', () => {
     expect(debitos(r).map((a) => [a.cuenta, a.valor, a.forma])).toEqual([['11050503', 20000, 'EFECTIVO']]);
   });
 });
+
+describe('Neuropsicología se lee como psicología', () => {
+  it.each([
+    ['CONSULTA APLICACION DE PRUEBA NEUROSICOLOGICA COLMEDICA 2026 TAR 72.700 PAC 20.000 ENT 52.700'],
+    ['CONSULTA DE NEUROPSICOLOGÍA PART 80.000'],
+    ['TERAPIA DE NEUROPSICOLOGIA PART 80.000'],
+    ['CONSULTA DE PSICOLOGIA PART 60.000'],
+  ])('«%s» → PSICOLOGIA', (texto) => {
+    expect(servicioDe(texto)).toBe('PSICOLOGIA');
+  });
+
+  it('una factura de neuropsicología entra en la plantilla con el producto de psicología (R → 04, copago → 08)', () => {
+    const p = prepararDocumentos([
+      fila({ documento: 'R-500', id: '123456', entidad: 'PARTICULARES', formaPago: 'EFECTIVO', valor: 80000, itemsRaw: 'CONSULTA DE NEUROPSICOLOGIA PART 80.000' }),
+      fila({ documento: 'COPG-9260', id: '123456', entidad: 'COLMEDICA MEDICINA PREPAGADA', formaPago: 'EFECTIVO', valor: 20000,
+        itemsRaw: 'CONSULTA APLICACION DE PRUEBA NEUROSICOLOGICA COLMEDICA 2026 TAR 72.700 PAC 20.000 ENT 52.700' }),
+    ]);
+    expect(p.facturas.map((f) => [f.documento, f.servicio, f.producto])).toEqual([['R-500', 'PSICOLOGIA', '04'], ['COPG-9260', 'PSICOLOGIA', '08']]);
+  });
+});
+

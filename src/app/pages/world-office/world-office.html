@@ -35,7 +35,7 @@
   <div class="actions">
     <button class="btn-primary btn-small" [disabled]="!puedeConectar()" (click)="conectar()">Conectar y leer catálogos</button>
     <button class="btn-outline btn-small" [disabled]="!puedePreparar()" (click)="preparar()">Preparar documentos</button>
-    <button class="btn-outline btn-small" [disabled]="!puedeExcel()" (click)="descargarPlantillas()">⬇ Plantillas oficiales World Office</button>
+    <button class="btn-outline btn-small" [disabled]="!puedeExcel()" (click)="descargarPlantillas()">⬇ Plantillas oficiales World Office (+ montaje manual)</button>
     <button class="btn-outline btn-small" [disabled]="!puedeApi()" (click)="revisarPacientes()">Revisar pacientes nuevos</button>
     <button class="btn-outline btn-small" [disabled]="!puedeApi()" (click)="simular()">Simular envío</button>
     <button class="btn-secondary btn-small" [disabled]="!puedeApi()" (click)="enviarReal()">Enviar a World Office</button>
@@ -50,7 +50,7 @@
     <p class="hint">
       Para recibos que abonan a varias facturas (RCR-A, RCL-A): el valor que va a cada factura es lo que quedó a
       crédito en ella. Si esas facturas son de días anteriores, sube aquí el reporte de caja de esas fechas
-      (no reemplaza el reporte cargado arriba). Sin ese dato el recibo queda como excepción: nunca se reparte a ojo.
+      (no reemplaza el reporte cargado arriba). Sin ese dato el recibo queda en «Montaje manual»: nunca se reparte a ojo.
       @if (cajaReferencia().length) { <button class="btn-outline btn-small" (click)="quitarCajaReferencia()">Quitar</button> }
     </p>
     @if (cajaReferenciaInfo()) { <p class="hint">{{ cajaReferenciaInfo() }}</p> }
@@ -87,8 +87,48 @@
       <div class="kpi ok"><div class="val">{{ prep()!.facturas.length }}</div><div class="lbl">Facturas FV · {{ sumFacturas() }}</div></div>
       <div class="kpi ok"><div class="val">{{ prep()!.recibos.length }}</div><div class="lbl">Recibos RC · {{ sumRecibos() }}</div></div>
       <div class="kpi"><div class="val">{{ prep()!.excluidos.length }}</div><div class="lbl">Excluidos · {{ sumExcluidos() }}</div></div>
-      <div class="kpi" [class.bad]="prep()!.excepciones.length" [class.ok]="!prep()!.excepciones.length"><div class="val">{{ prep()!.excepciones.length }}</div><div class="lbl">Excepciones · {{ sumExcepciones() }}</div></div>
+      <div class="kpi" [class.warn]="montaje().length" [class.ok]="!montaje().length"><div class="val">{{ montajeDocs() }}</div><div class="lbl">Montaje manual · {{ montajeTotal() }}</div></div>
     </div>
+
+    <div class="subtitulo">Montaje manual en World Office</div>
+    @if (montaje().length) {
+      <p class="hint">
+        <strong>{{ montaje().length }}</strong> movimiento(s) de <strong>{{ montajeDocs() }}</strong> documento(s) por
+        <strong>{{ montajeTotal() }}</strong> no entraron en la plantilla de facturas ni en la de recibos. Hay que montarlos a mano
+        en World Office. El Excel trae, por cada movimiento, el documento original, el paciente, la forma de pago, el valor y
+        <strong>por qué no entró</strong>. Los movimientos que ya están en las plantillas no se repiten aquí.
+      </p>
+      <table class="fin-table">
+        <tr><th>Tipo de movimiento</th><th style="text-align:right">Movimientos</th><th style="text-align:right">Documentos</th><th style="text-align:right">Valor</th></tr>
+        @for (g of montajeResumen(); track g.tipo) {
+          <tr><td>{{ g.tipo }}</td><td style="text-align:right">{{ g.movimientos }}</td><td style="text-align:right">{{ g.documentos }}</td><td style="text-align:right">{{ fmtCOP(g.valor) }}</td></tr>
+        }
+        <tr><td><strong>Total pendiente de montar</strong></td><td style="text-align:right"><strong>{{ montaje().length }}</strong></td>
+          <td style="text-align:right"><strong>{{ montajeDocs() }}</strong></td><td style="text-align:right"><strong>{{ montajeTotal() }}</strong></td></tr>
+      </table>
+      <div class="actions" style="margin-top:8px;">
+        <button class="btn-primary btn-small" (click)="descargarMontaje()">DESCARGAR EXCEL DE MONTAJE MANUAL</button>
+        <button class="btn-outline btn-small" (click)="verMontajeDetalle.set(!verMontajeDetalle())">{{ verMontajeDetalle() ? 'Ocultar' : 'Ver' }} movimientos y por qué no entraron</button>
+      </div>
+      @if (verMontajeDetalle()) {
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>Tipo</th><th>Fecha</th><th>Documento</th><th>Paciente / tercero</th><th>Forma de pago</th><th>Valor</th><th>Por qué no entró en la plantilla</th></tr></thead>
+            <tbody>
+              @for (x of montaje(); track x.fila) {
+                <tr>
+                  <td>{{ x.tipo }}</td><td style="white-space:nowrap">{{ x.fecha }}</td><td>{{ x.documento }}</td><td>{{ x.nombre }}</td>
+                  <td>{{ x.formaPago }}</td><td style="text-align:right">{{ fmtCOP(x.valor) }}</td>
+                  <td>{{ x.explicacion }}@if (x.filasEnCero.length) { <br /><small>Incluye {{ x.filasEnCero.length }} movimiento(s) en $0 del mismo documento</small> }@if (x.facturasAbonadas) { <br /><small>Abona: {{ x.facturasAbonadas }}</small> }<br /><small>{{ x.motivo }}</small></td>
+                </tr>
+              }
+            </tbody>
+          </table>
+        </div>
+      }
+    } @else {
+      <p class="hint" style="color:var(--verde)">Todos los movimientos se procesaron con las plantillas automáticas de facturas y recibos: no hay nada para montar a mano.</p>
+    }
     @if (soloPlantilla()) {
       <p class="hint">{{ soloPlantilla() }} documento(s) se cargan solo con la plantilla Excel (no se envían por API): aparecen como «SOLO PLANTILLA».</p>
     }
@@ -230,7 +270,7 @@
           }
           @for (d of prep()!.excepciones; track d.documento) {
             <tr>
-              <td></td><td>—</td><td>{{ d.documento }}</td><td>{{ d.fecha }}</td>
+              <td></td><td title="No entró en las plantillas: va en el Excel de montaje manual">Manual</td><td>{{ d.documento }}</td><td>{{ d.fecha }}</td>
               <td>{{ d.empresaKey }}</td><td>{{ d.cliente }}</td><td>{{ d.nombre }}</td>
               <td colspan="4">{{ d.formasOrigen }}</td>
               <td style="text-align:right">{{ fmtCOP(d.valor) }}</td><td></td>

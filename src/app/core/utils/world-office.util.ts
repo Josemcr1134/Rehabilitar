@@ -8,6 +8,7 @@ import { FP } from '../models/clasificacion.model';
 import { normalizarFormaPago, prefijoDocumento } from './clasificacion.util';
 import { extraerTarifa } from './tarifa.util';
 import { up } from './normalizacion.util';
+import { movimientosMontajeManual } from './world-office-montaje.util';
 import {
   Asiento, CENTROS, ControlRevisoria, ExcepcionWO, ExcluidoWO, FacturaWO, PRODUCTO, PreparacionWO, ReciboWO, TABLA_A, WO_CONFIG,
 } from '../models/world-office.model';
@@ -24,7 +25,9 @@ export function servicioDe(texto: string): string {
   const s = key(texto);
   if (/OCUPACI/.test(s)) return 'TERAPIA OCUPACIONAL';
   if (/FONOAUDIO/.test(s)) return 'FONOAUDIOLOGIA';
-  if (/PSICOLOG/.test(s)) return 'PSICOLOGIA';
+  // Neuropsicología es psicología. Medifolios la escribe con y sin P («NEUROPSICOLOGIA», «NEUROSICOLOGICA»):
+  // P? cubre las dos, igual que «PSICOLOGIA» y «SICOLOGIA».
+  if (/P?SICOLOG/.test(s)) return 'PSICOLOGIA';
   if (/FISIOTERAP/.test(s)) return 'FISIOTERAPIA';
   return '';
 }
@@ -146,6 +149,7 @@ export function prepararDocumentos(caja: CajaRecord[], cajaReferencia: CajaRecor
       movimientos: filas.length, formasOrigen: [...new Set(filas.map((f) => String(f.formaPago || '').trim()))].join(' + '),
       avisos: [] as string[],
       envioAPI: true,
+      filasOrigen: filas.map((f) => f._orden),
     };
     const excluir = (motivo: string) => excluidos.push({ ...base, motivo });
     const excepcion = (motivo: string) => excepciones.push({ ...base, motivo });
@@ -283,7 +287,9 @@ export function prepararDocumentos(caja: CajaRecord[], cajaReferencia: CajaRecor
     a.fechaRegistro === b.fechaRegistro ? a.orden - b.orden : a.fechaRegistro < b.fechaRegistro ? -1 : 1;
   facturas.sort(orden); recibos.sort(orden);
 
-  const out: PreparacionWO = { facturas, recibos, excluidos, excepciones, totalCaja, movimientos: caja.length, controles: [], porEmpresaForma: {} };
+  const out: PreparacionWO = { facturas, recibos, excluidos, excepciones, montajeManual: [], totalCaja, movimientos: caja.length, controles: [], porEmpresaForma: {} };
+  // Lo que no entró en ninguna plantilla se organiza para montarlo a mano (después de saber qué sí entró).
+  out.montajeManual = movimientosMontajeManual(caja, out);
   out.controles = controles(out);
   return out;
 }
@@ -343,7 +349,22 @@ export function controles(p: PreparacionWO): ControlRevisoria[] {
     }
   });
   c.push({ control: 'Consecutivos por prefijo sin saltos ni duplicados', ok: !huecos.length, detalle: huecos.length ? 'Faltan / revisar: ' + huecos.join(', ') : 'Sin saltos' });
-  c.push({ control: 'Excepciones para decisión de contabilidad', ok: !p.excepciones.length, detalle: p.excepciones.length ? `${p.excepciones.length} documento(s) detenidos por ${fmtCOP(vE)}` : 'Ninguna' });
+  const mm = p.montajeManual || [];
+  c.push({
+    control: 'Montaje manual en World Office', ok: !mm.length,
+    detalle: mm.length ? `${mm.length} movimiento(s) de ${p.excepciones.length} documento(s) por ${fmtCOP(vE)}: descarga el Excel de montaje manual`
+      : 'Ninguno: todo quedó en las plantillas automáticas',
+  });
+  // Cada movimiento del reporte queda en UN solo lugar: FV, RC, montaje manual o «no se carga».
+  const lugar = new Map<number, number>();
+  [...p.facturas, ...p.recibos, ...p.excluidos].forEach((d) => (d.filasOrigen || []).forEach((i) => lugar.set(i, (lugar.get(i) || 0) + 1)));
+  mm.forEach((x) => [x.fila, ...(x.filasEnCero || [])].forEach((i) => lugar.set(i, (lugar.get(i) || 0) + 1)));
+  const repetidos = [...lugar].filter(([, n]) => n > 1).length;
+  const sinLugar = p.movimientos - [...lugar].filter(([i]) => i < p.movimientos).length;
+  c.push({
+    control: 'Cada movimiento en un solo lugar (FV, RC, montaje manual o no se carga)', ok: !repetidos && !sinLugar,
+    detalle: !repetidos && !sinLugar ? `${p.movimientos} movimientos: ninguno repetido ni perdido` : `${repetidos} repetido(s) · ${sinLugar} sin lugar`,
+  });
   const anuladas = [...p.facturas.filter((f) => f.anulado), ...p.recibos.filter((r) => r.anulado)];
   c.push({ control: 'Anulados (se crean y se anulan en WO)', ok: true, detalle: anuladas.length ? anuladas.map((a) => `${a.documento} ${fmtCOP(a.valor)}`).join(', ') : 'Ninguno' });
   // Cuadre por empresa y forma de pago.
