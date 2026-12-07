@@ -50,13 +50,14 @@ explícito de la integración con World Office: *"Las credenciales, API Keys o t
 deben permanecer en el backend/variables de entorno y nunca quedar expuestos en el frontend."*
 Confirmar este cambio con el responsable del repositorio (CODEOWNERS) antes de fusionar.
 
-- **Backend:** `api/worldoffice.js` (función serverless de Vercel). Es el único que habla con
-  `https://api.worldoffice.cloud/api/v1`, con el encabezado `Authorization: WO <WO_API_TOKEN>`.
+- **Backend:** `api/worldoffice.js` (función serverless de Vercel). Es el único que habla con World Office.
+  Desde el paso 23 (2026-12) usa la **API V2**: `https://apiplus.worldoffice.cloud/api/externa/v2`, con el
+  encabezado `Authorization: <WO_API_TOKEN>` (sin prefijo). Ver «Migración a la API V2» al final.
   Solo permite una lista blanca de rutas (lecturas de catálogos/consultas y creación, contabilización
   y anulación de facturas y documentos contables). Se eliminó el reenvío directo `/wo/*` de
   `vercel.json` y `proxy.conf.json`: el navegador ya no puede llamar a World Office por su cuenta.
 - **Variables de entorno (Vercel › Settings › Environment Variables):**
-  - `WO_API_TOKEN` — token generado en World Office › Configuración › Configuración General › API.
+  - `WO_API_TOKEN` — token de la API V2, generado en World Office › Configuración › API.
   - `APP_ACCESS_KEY` — clave que escribe la persona en la página para poder usar el backend.
   - Opcionales `KV_REST_API_URL` / `KV_REST_API_TOKEN` (Upstash / Vercel KV): historial compartido de
     envíos y bloqueo anti-duplicados del lado del servidor. Sin ellas, el historial queda solo en el
@@ -294,3 +295,44 @@ Notas de `vercel.json` (diferencias con el de `LILIAN/vercel.json` del index.htm
   R/COPG/COPL/LA de pacientes (sin RCL-A ni terceros con NIT) y se muestra cómo se compone el total del reporte (asume paciente +
   abonos a deuda + anticipos recibidos + entidades + anulados + otros = total); la fecha/motivo de anulación sale de la cabecera de
   facturación si se sube; «Por servicio» agrupa por servicio base (sin «(cédula nombre)», cola NUA ni tarifa).
+
+## Migración a la API V2 de World Office (paso 23, 2026-12-07)
+
+World Office deshabilitó la API V1 (`api.worldoffice.cloud/api/v1` responde 401). Contrato usado:
+OpenAPI «World Office API V2» 2.0, guardado en `docs/world-office-api-v2.json`. No se agregó ningún
+servicio que la app no usara antes; cada uno se cambió por su equivalente V2 documentado.
+
+| Uso en la app | V1 | V2 |
+|---|---|---|
+| Empresas | POST /empresas/listarEmpresas | GET /global/empresas (se envía su `prefijo`) |
+| Prefijos FV/RC/NC | POST /documentosTipos/listarPrefijoDocumento | GET /global/prefijos-documento?codigoDocumento= (se envía su `nombre`) |
+| Formas de pago FV | POST /formasDePago/listarFormaPagoDocumento | GET /global/formas-pago?codigoDocumento=FV (se envía su `codigo`) |
+| Formas de pago contables | POST /contabilidad/listarFormasPagoContable | — (los renglones contables V2 no llevan forma de pago) |
+| Monedas / bodegas / centros de costo | POST listar… | GET /global/monedas, /global/bodegas, /global/centros-costo (por `codigo`) |
+| Tercero | GET /terceros/identificacion/{id} | GET /terceros/{identificacion} (no existe = 422 código 1045) |
+| Inventario | GET /inventarios/consultaCodigo/{c} | GET /inventarios/{codigo} |
+| Cuenta contable | GET /cuentasContables/consultaCodigo/{c} | GET /documentos-contables/cuentas-contables/{RC\|NC} (listado completo, una vez) |
+| Crear factura | POST /documentos/crearDocumentoVenta | POST /documentos-venta (`tipoDocumento: FV`) |
+| Crear recibo / nota | POST /contabilidad/crearDocContable | POST /documentos-contables (`tipoDocumento: RC` o `NC`) |
+| Buscar duplicados | POST listarDocumentoVenta / listarDocContable | GET /documentos-venta y /documentos-contables (`busqueda` en concepto, `prefijo`+`numero`) |
+| Contabilizar FV | POST /documentos/contabilizarDocumento/{id} | POST /documentos-venta/{empresa}/FV/{prefijo}/{numero}/contabilizar |
+| Anular | POST …/anularDocumento/{id} | POST /documentos-venta\|documentos-contables/{empresa}/{tipo}/{prefijo}/{numero}/anular |
+
+Cambios de comportamiento que impone la V2 (decisiones tomadas, revisar con contabilidad):
+- **Número:** la V2 no permite fijarlo; World Office pone el consecutivo del prefijo. Se quitó la casilla
+  «Conservar el número». El documento de Medifolios va en el concepto de la factura («PAGO DEL DÍA R-16805»),
+  igual que ya iba en los recibos, porque la V2 no tiene prefijo/número externo al crear.
+- **Llave del documento:** ya no hay id; un documento se identifica por empresa/tipo/prefijo/número
+  (historial y bitácora guardan esa llave).
+- **Contabilización:** la V2 contabiliza la factura al crearla si no tiene advertencias; la app solo llama
+  «contabilizar» si no quedó contabilizada. Nunca se pide el envío a la DIAN (`senEnviarDian`): las facturas
+  R/COPG/COPL ya se emitieron electrónicamente desde Medifolios.
+- **Notas contables:** la V2 lleva un solo tercero (`terceroExterno`) y los renglones no tienen tercero propio.
+  Las notas con un paciente distinto por línea (AP, APL, APR…) quedan «SOLO PLANTILLA» y se cargan con
+  PlantillaNotasDeContabilidad. No se dividió la nota en varias para no cambiar la numeración sin aprobación.
+- **Recibos:** sin forma de pago en el renglón; el medio de pago queda en la cuenta débito (caja, banco).
+- **Errores:** el backend junta `code`/`message`/`details` (400, 401, 429, 500, 503) y
+  `error.encabezado`/`error.renglones` (422) con su código, más el `requestId` para soporte.
+- **Token rechazado:** si World Office responde 401, la app dice que el token fue rechazado (y ya no que la
+  clave de la app es incorrecta).
+- Pendiente de probar contra la cuenta real: catálogos, una factura y un recibo en modo Simular; luego uno real.

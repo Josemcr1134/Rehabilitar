@@ -30,14 +30,30 @@ type DocumentoWO = FacturaWO | ReciboWO;
  */
 export function esSinRegistros(e: unknown): boolean {
   if (!(e instanceof WoApiError) || [401, 403, 503].includes(e.status)) return false;
+  // API V2: «no existe» es un 422 con el código 1045 (Consultar tercero / inventario / documento).
+  const wo = e.json && typeof e.json === 'object' ? e.json.wo : null;
+  if (wo && String(wo.code ?? '') === '1045') return true;
   const texto = (e.message || '') + ' ' + (e.json ? JSON.stringify(e.json) : '');
-  return /NO HAY REGISTROS/i.test(texto);
+  return /NO HAY REGISTROS/i.test(texto) || /^\[1045\]/.test(e.message || '');
+}
+
+/** Llave V2 de un documento: empresa/tipo/prefijo/número (sin prefijo, «-»). Es lo que usan las rutas de contabilizar y anular. */
+export function llaveDocumento(d: { empresa?: unknown; tipoDocumento?: unknown; prefijo?: unknown; numero?: unknown } | null | undefined): string {
+  if (!d || d.numero === undefined || d.numero === null || !d.empresa || !d.tipoDocumento) return '';
+  return [d.empresa, d.tipoDocumento, d.prefijo || '-', d.numero].map((x) => encodeURIComponent(String(x))).join('/');
+}
+
+/** Arma «?a=1&b=2» sin los valores vacíos. */
+function query(params: Record<string, string | number | null | undefined>): string {
+  const q = Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')
+    .map(([k, v]) => `${k}=${encodeURIComponent(String(v))}`).join('&');
+  return q ? '?' + q : '';
 }
 
 /**
  * El token de World Office YA NO pasa por el navegador: vive en la variable de
  * entorno WO_API_TOKEN del backend (api/worldoffice.js), que es quien habla con
- * api.worldoffice.cloud. La página solo envía la clave de acceso de la app
+ * la API V2 de World Office (apiplus.worldoffice.cloud). La página solo envía la clave de acceso de la app
  * (APP_ACCESS_KEY), que se guarda en sessionStorage: se olvida al cerrar la
  * pestaña o con «Cerrar sesión de World Office».
  */
@@ -78,6 +94,8 @@ export class WorldOfficeService {
   readonly archivosCabecera = signal<ArchivoCabecera[]>([]);
   private cache: { terceros: Record<string, EntidadCatalogo | null>; inventarios: Record<string, EntidadCatalogo | null>; cuentas: Record<string, EntidadCatalogo | null> } =
     { terceros: {}, inventarios: {}, cuentas: {} };
+  /** Plan de cuentas usable en RC / NC (API V2: no hay consulta por código, se lee la lista una vez por tipo). */
+  private cuentasPorTipo: Partial<Record<'RC' | 'NC', Promise<Record<string, EntidadCatalogo>>>> = {};
 
   // ---------------- BACKEND ----------------
   private async backend(cuerpo: unknown, metodoHttp: 'GET' | 'POST' = 'POST', query = ''): Promise<any> {
@@ -96,7 +114,7 @@ export class WorldOfficeService {
     if (json === null) throw new WoApiError('El servidor no respondió JSON: ¿está desplegado api/worldoffice.js?', resp.status);
     return json;
   }
-  /** Lecturas a World Office (listar*, consultas por código/ID) a través del backend. */
+  /** Lecturas a World Office (catálogos, terceros, listados) a través del backend. En la API V2 todas son GET. */
   private woFetch(method: 'GET' | 'POST', ruta: string, body?: unknown): Promise<any> {
     return this.backend({ accion: 'consultar', metodo: method, ruta, cuerpo: body });
   }
@@ -118,21 +136,21 @@ export class WorldOfficeService {
     return encontrarArrayObjetos(d) || [];
   }
 
-  private async listarTodo(ruta: string, filtros?: unknown[]): Promise<any[]> {
-    const porPagina = 100; let pagina = 0, acumulado: any[] = [];
-    while (pagina < 50) {
+  /** Recorre todas las páginas de un listado V2 (`data.content`, máx. 100 por página). */
+  private async listarTodo(ruta: string, params: Record<string, string | number | null | undefined> = {}, maxPaginas = 50): Promise<any[]> {
+    const tamanoPagina = 100; let pagina = 0, acumulado: any[] = [];
+    while (pagina < maxPaginas) {
       let json: any;
       try {
-        json = await this.woFetch('POST', ruta, {
-          columnaOrdenar: 'id', pagina, registrosPorPagina: porPagina, orden: 'ASC', filtros: filtros || [], canal: 0, registroInicial: pagina * porPagina,
-        });
+        json = await this.woFetch('GET', ruta + query({ ...params, pagina, tamanoPagina }));
       } catch (e) {
-        if (esSinRegistros(e)) break; // catálogo vacío o se acabaron las páginas
+        if (esSinRegistros(e)) break; // catálogo vacío
         throw e;
       }
       const arr = this.lista(json);
       acumulado = acumulado.concat(arr);
-      if (arr.length < porPagina) break;
+      const d = json && json.data;
+      if (arr.length < tamanoPagina || (d && d.ultima === true)) break;
       pagina++;
     }
     return acumulado;
@@ -146,15 +164,34 @@ export class WorldOfficeService {
       const d = json && json.data !== undefined ? json.data : json;
       c[ruta] = Array.isArray(d) ? d[0] || null : d && Array.isArray(d.content) ? d.content[0] || null : d || null;
     } catch (e) {
+      // V2: «no existe» = 422 con código 1045; 400 = identificación/código mal formado.
       if (esSinRegistros(e) || (e instanceof WoApiError && (e.status === 404 || e.status === 400))) c[ruta] = null; else throw e;
     }
     return c[ruta];
   }
 
-  private tercero(ident: string) { return this.porRuta('terceros', '/terceros/identificacion/' + encodeURIComponent(normId(ident))); }
-  private inventario(codigo: string) { return this.porRuta('inventarios', '/inventarios/consultaCodigo/' + encodeURIComponent(codigo)); }
-  private cuenta(codigo: string) { return this.porRuta('cuentas', '/cuentasContables/consultaCodigo/' + encodeURIComponent(codigo)); }
+  /** GET /terceros/{identificacion} (V2: solo encuentra terceros con rol cliente, proveedor o vendedor). */
+  private tercero(ident: string) { return this.porRuta('terceros', '/terceros/' + encodeURIComponent(normId(ident))); }
+  /** GET /inventarios/{codigo}. */
+  private inventario(codigo: string) { return this.porRuta('inventarios', '/inventarios/' + encodeURIComponent(codigo)); }
 
+  /**
+   * Cuenta contable por código, del plan de cuentas usable en el tipo de documento (RC o NC).
+   * La V2 no tiene «consultar cuenta por código»: se lee el listado completo una vez y se guarda.
+   */
+  private async cuenta(codigo: string, tipo: 'RC' | 'NC'): Promise<EntidadCatalogo | null> {
+    if (!this.cuentasPorTipo[tipo]) {
+      this.cuentasPorTipo[tipo] = this.listarTodo('/documentos-contables/cuentas-contables/' + tipo, { ordenarPor: 'codigo' }, 200)
+        .then((arr) => { const m: Record<string, EntidadCatalogo> = {}; arr.forEach((c: any) => { if (c && c.codigo) m[String(c.codigo)] = c; }); return m; });
+      this.cuentasPorTipo[tipo]!.catch(() => { delete this.cuentasPorTipo[tipo]; });
+    }
+    return (await this.cuentasPorTipo[tipo]!)[String(codigo).trim()] || null;
+  }
+
+  /**
+   * Catálogos de la API V2. Cada uno se indexa por nombre (lo que usa la configuración de contabilidad)
+   * y por código, y lo que se envía a World Office es el CÓDIGO (empresa = su prefijo, prefijo = su nombre).
+   */
   async cargarCatalogos(): Promise<CatalogosWO> {
     const cat: CatalogosWO = { empresas: {}, prefijos: { FV: {}, RC: {}, NC: {} }, formasVenta: {}, formasContables: {}, monedas: {}, bodegas: {}, centros: {}, errores: [] };
     const intento = async (nombre: string, fn: () => Promise<void>) => {
@@ -163,20 +200,20 @@ export class WorldOfficeService {
         if (e instanceof WoApiError && (e.status === 401 || e.status === 503)) throw e;
       }
     };
-    await intento('Empresas', async () => (await this.listarTodo('/empresas/listarEmpresas')).forEach((e: any) => { cat.empresas[key(e.nombre)] = e; }));
+    await intento('Empresas', async () => (await this.listarTodo('/global/empresas')).forEach((e: any) => { cat.empresas[key(e.nombre)] = e; }));
     for (const tipo of ['FV', 'RC', 'NC'] as const) {
-      await intento('Prefijos ' + tipo, async () => (await this.listarTodo('/documentosTipos/listarPrefijoDocumento', [{
-        atributo: 'codigoDocumento', valor: '', valor2: null, tipoFiltro: 0, tipoDato: 0, nombreColumna: null,
-        valores: [tipo], clase: 'documentoTipoes', operador: 0, subGrupo: 'filtro',
-      }])).forEach((p: any) => { cat.prefijos[tipo][key(p.nombre)] = p; }));
+      await intento('Prefijos ' + tipo, async () => (await this.listarTodo('/global/prefijos-documento', { codigoDocumento: tipo }))
+        .forEach((p: any) => { cat.prefijos[tipo][key(p.nombre)] = p; }));
     }
-    await intento('Formas de pago', async () => (await this.listarTodo('/formasDePago/listarFormaPagoDocumento')).forEach((f: any) => {
+    await intento('Formas de pago', async () => (await this.listarTodo('/global/formas-pago', { codigoDocumento: 'FV' })).forEach((f: any) => {
       cat.formasVenta[key(f.nombre)] = f; if (f.codigo) cat.formasVenta[key(f.codigo)] = cat.formasVenta[key(f.codigo)] || f;
     }));
-    await intento('Formas de pago contables', async () => (await this.listarTodo('/contabilidad/listarFormasPagoContable')).forEach((f: any) => { cat.formasContables[key(f.nombre)] = f; }));
-    await intento('Monedas', async () => (await this.listarTodo('/monedas/listarMonedas')).forEach((m: any) => { cat.monedas[key(m.codigo)] = m; cat.monedas[key(m.nombre)] = m; }));
-    await intento('Bodegas', async () => (await this.listarTodo('/bodegas/listarBodega')).forEach((b: any) => { cat.bodegas[key(b.nombre)] = b; if (b.codigo) cat.bodegas[key(b.codigo)] = b; }));
-    await intento('Centros de costo', async () => (await this.listarTodo('/centrosDeCosto/listarCentroCosto')).forEach((c: any) => { cat.centros[key(c.nombre)] = c; }));
+    // En la V2 los renglones de RC y NC no llevan forma de pago: ya no se lee ese catálogo (formasContables queda vacío).
+    await intento('Monedas', async () => (await this.listarTodo('/global/monedas')).forEach((m: any) => { cat.monedas[key(m.codigo)] = m; cat.monedas[key(m.nombre)] = m; }));
+    await intento('Bodegas', async () => (await this.listarTodo('/global/bodegas')).forEach((b: any) => { cat.bodegas[key(b.nombre)] = b; if (b.codigo) cat.bodegas[key(b.codigo)] = cat.bodegas[key(b.codigo)] || b; }));
+    await intento('Centros de costo', async () => (await this.listarTodo('/global/centros-costo')).forEach((c: any) => {
+      cat.centros[key(c.nombre)] = c; if (c.codigo) cat.centros[key(c.codigo)] = cat.centros[key(c.codigo)] || c;
+    }));
     return cat;
   }
 
@@ -184,6 +221,7 @@ export class WorldOfficeService {
     this.claveApp.set(clave.trim());
     if (!this.claveApp()) return { ok: false, mensaje: 'Escribe la clave de acceso de la aplicación.' };
     this.cache = { terceros: {}, inventarios: {}, cuentas: {} };
+    this.cuentasPorTipo = {};
     try {
       const cat = await this.cargarCatalogos();
       this.cat.set(cat);
@@ -193,7 +231,10 @@ export class WorldOfficeService {
     } catch (e) {
       this.cat.set(null);
       if (e instanceof WoApiError) {
-        if (e.status === 401) { borrarClave(); return { ok: false, mensaje: 'Clave de la aplicación incorrecta, o World Office rechazó el token configurado en el servidor.' }; }
+        if (e.status === 401 && e.json && e.json.woStatus === 401) {
+          return { ok: false, mensaje: 'Tu clave de la aplicación está bien, pero World Office rechazó el token (401). Revisa que WO_API_TOKEN en Vercel sea el token de la API V2 (World Office › Configuración › API).' };
+        }
+        if (e.status === 401) { borrarClave(); return { ok: false, mensaje: 'Clave de acceso de la aplicación incorrecta.' }; }
         if (e.status === 503) return { ok: false, mensaje: 'Falta configurar el servidor: ' + e.message };
         if (e.status === 404 || e.status === 405) return { ok: false, mensaje: 'No responde /api/worldoffice: revisa que api/worldoffice.js esté desplegado (en local: npm run wo:dev).' };
       }
@@ -211,11 +252,12 @@ export class WorldOfficeService {
     this.pacientesNuevos.set(null);
     this.limpiarCabecera();
     this.cache = { terceros: {}, inventarios: {}, cuentas: {} };
+    this.cuentasPorTipo = {};
   }
 
   // ---------------- PACIENTES NUEVOS (TERCEROS) ----------------
   /**
-   * Busca en World Office cada cliente de los documentos (GET /terceros/identificacion/{id}).
+   * Busca en World Office cada cliente de los documentos (GET /terceros/{identificacion}).
    * Los que no existen quedan en `pacientesNuevos`, listos para completar sus datos y
    * descargar la plantilla oficial de terceros. Se vuelve a preguntar por los que antes
    * no existían, por si ya se importaron.
@@ -280,8 +322,17 @@ export class WorldOfficeService {
       `PlantillaTerceros_PacientesNuevos_${new Date().toISOString().slice(0, 10)}.xlsx`);
   }
 
-  // ---------------- ARMADO DE PAYLOADS (JSON de la API, equivalente a las plantillas) ----------------
-  async armarFactura(f: FacturaWO, conservarNumero: boolean, basico = false): Promise<{ payload?: any; falta?: string[] }> {
+  // ---------------- ARMADO DE PAYLOADS (JSON de la API V2, equivalente a las plantillas) ----------------
+  /**
+   * POST /documentos-venta (API V2). Todo se envía por CÓDIGO: empresa = prefijo de la empresa,
+   * prefijo = nombre del prefijo, cliente y vendedor = identificación, forma de pago, inventario,
+   * bodega y centro de costo = su código.
+   * La V2 no permite fijar el número (World Office pone el consecutivo del prefijo) ni tiene
+   * prefijo/número externo: el documento de Medifolios queda en el concepto («PAGO DEL DÍA R-16805»),
+   * que es el campo por el que la V2 busca documentos (control de duplicados).
+   * `_conservarNumero` se ignora en la V2. `basico` deja solo los campos obligatorios del contrato + concepto.
+   */
+  async armarFactura(f: FacturaWO, _conservarNumero = false, basico = false): Promise<{ payload?: any; falta?: string[] }> {
     const cat = this.cat(); if (!cat) return { falta: ['sin catálogos: conecta primero'] };
     const falta: string[] = [];
     const empresa = cat.empresas[key(f.empresa)]; if (!empresa) falta.push('empresa «' + f.empresa.trim() + '»');
@@ -294,27 +345,29 @@ export class WorldOfficeService {
     const vendedor = await this.tercero(WO_CONFIG.vendedorIdentificacion); if (!vendedor) falta.push('vendedor ' + WO_CONFIG.vendedorIdentificacion);
     const prod = await this.inventario(f.producto); if (!prod) falta.push('producto «' + f.producto + '»');
     if (falta.length) return { falta };
-    const unidad = (prod!['unidadMedida'] as any)?.codigo || WO_CONFIG.unidadMedida;
-    const payload: any = {
-      fecha: f.fecha, prefijo: pref.id, documentoTipo: 'FV', concepto: f.concepto,
-      idEmpresa: empresa.id, idTerceroExterno: cliente!.id, idTerceroInterno: vendedor!.id,
-      idFormaPago: forma.id, idMoneda: moneda.id, trm: 1,
-      // Trazabilidad: el documento de Medifolios queda en los campos «externos» de World Office.
-      prefijoExterno: f.prefijo, numeroExterno: String(f.numero),
-      reglones: [{
-        idInventario: prod!.id, unidadMedida: unidad, cantidad: f.cantidad, valorUnitario: f.valorUnitario,
-        valorTotal: f.cantidad * f.valorUnitario, idBodega: bodega.id, idCentroCosto: centro.id,
-        concepto: f.concepto, porDescuento: 0,
-      }],
+    const unidad = String((prod!['unidadMedida'] as any)?.codigo || WO_CONFIG.unidadMedida);
+    const renglon: any = {
+      inventario: String(prod!['codigo'] ?? f.producto), unidadMedida: unidad, bodega: String(bodega['codigo']),
+      cantidad: f.cantidad, valorUnitario: f.valorUnitario, centroCostos: String(centro['codigo']),
+      concepto: f.concepto, descuento: 0,
     };
-    if (conservarNumero) payload.numero = f.numero;
+    const payload: any = {
+      fecha: f.fecha, tipoDocumento: 'FV', empresa: String(empresa['prefijo']), prefijo: String(pref['nombre']),
+      cliente: { identificacion: normId(f.cliente) }, vendedor: normId(WO_CONFIG.vendedorIdentificacion),
+      formaPago: String(forma['codigo']), moneda: String(moneda['codigo']), trm: 1,
+      // Trazabilidad: el documento de Medifolios queda en el concepto (la V2 no tiene prefijo/número externo).
+      concepto: `${f.concepto} ${documentoWO(f)}`,
+      renglones: [renglon],
+    };
+    // Nunca se pide el envío a la DIAN: las facturas R/COPG/COPL ya se emitieron electrónicamente desde Medifolios.
     if (basico) {
-      delete payload.concepto; delete payload.prefijoExterno; delete payload.numeroExterno;
-      delete payload.reglones[0].valorTotal;
+      delete payload.moneda; delete payload.trm;
+      delete renglon.concepto; delete renglon.descuento;
     }
     return { payload };
   }
 
+  /** POST /documentos-contables con tipoDocumento «RC» (API V2). Los renglones van por código de cuenta. */
   async armarRecibo(r: ReciboWO): Promise<{ payload?: any; falta?: string[] }> {
     const cat = this.cat(); if (!cat) return { falta: ['sin catálogos: conecta primero'] };
     const falta: string[] = [];
@@ -323,49 +376,54 @@ export class WorldOfficeService {
     const ter = await this.tercero(r.cliente); if (!ter) falta.push('tercero ' + r.cliente + ' (paciente nuevo: créalo con la plantilla de terceros)');
     const centro = r.centroCosto ? cat.centros[key(r.centroCosto)] : null;
     if (r.centroCosto && !centro) falta.push('centro de costos «' + r.centroCosto + '»');
-    const asientos: any[] = [];
+    const renglones: any[] = [];
     for (const a of r.asientos) {
-      const cta = await this.cuenta(a.cuenta);
-      if (!cta) { falta.push('cuenta contable ' + a.cuenta); continue; }
-      const as: any = {
-        cuentaContableId: cta.id, concepto: r.concepto, terceroId: ter ? ter.id : null,
+      const cta = await this.cuenta(a.cuenta, 'RC');
+      if (!cta) { falta.push('cuenta contable ' + a.cuenta + ' (no está activa o no se puede usar en RC)'); continue; }
+      if (cta['senManejaCentroCosto'] && !centro) { falta.push('la cuenta ' + a.cuenta + ' exige centro de costos y el recibo no tiene'); continue; }
+      const ren: any = {
+        cuentaContable: String(cta['codigo']), concepto: r.concepto,
         valorDebito: a.naturaleza === 'D' ? a.valor : 0, valorCredito: a.naturaleza === 'C' ? a.valor : 0, fechaVencimiento: r.fecha,
       };
-      if (centro) as.centroCostosId = centro.id;
-      if (a.naturaleza === 'D') {
-        const nombreFp = WO_CONFIG.formaPagoContable[a.forma!];
-        if (nombreFp) {
-          const fp = cat.formasContables[key(nombreFp)];
-          if (!fp) falta.push('forma de pago contable «' + nombreFp + '»'); else as.formaPago = { formaPagoId: fp.id };
-        }
-      }
-      asientos.push(as);
+      if (centro) ren.centroCostos = String(centro['codigo']);
+      // En la V2 los renglones contables no llevan forma de pago: el medio queda en la cuenta débito (caja, banco…).
+      renglones.push(ren);
     }
     if (falta.length) return { falta };
-    return { payload: { documentoTipo: 'RC', fecha: r.fecha, empresaId: empresa.id, terceroId: ter!.id, prefijoId: pref.id, concepto: r.concepto, asientos } };
+    return { payload: { tipoDocumento: 'RC', fecha: r.fecha, empresa: String(empresa!['prefijo']), prefijo: String(pref!['nombre']),
+      terceroExterno: normId(r.cliente), concepto: r.concepto, renglones } };
+  }
+
+  /** Un listado V2 de documentos, sin romperse si World Office responde «no existe». */
+  private async listarDocumentos(ruta: '/documentos-venta' | '/documentos-contables', params: Record<string, string | number | null | undefined>): Promise<any[]> {
+    try { return this.lista(await this.woFetch('GET', ruta + query({ ...params, tamanoPagina: 50, ordenarPor: 'id', orden: 'DESC' }))) as any[]; }
+    catch (e) { if (esSinRegistros(e)) return []; throw e; }
   }
 
   /**
-   * ¿El documento ya está en World Office? Facturas: mismo prefijo y número.
+   * ¿El documento ya está en World Office?
+   * Facturas: el documento de Medifolios en el concepto (V2) o, si se cargó por la V1, su prefijo/número
+   * externo o el mismo prefijo y número (opción «conservar número» de la V1).
    * Recibos: el documento de Medifolios va dentro del concepto («ANTICIPO ANTR-1995»).
    */
   private async buscarExistente(d: DocumentoWO): Promise<EntidadCatalogo | null> {
-    const filtroTipo = { atributo: 'documentoTipo.codigoDocumento', valor: d.tipo, valor2: null, tipoFiltro: 0, tipoDato: 0, nombreColumna: null, valores: null, clase: null, operador: 0, subGrupo: 'filtro' };
-    const base = { columnaOrdenar: 'id', pagina: 0, registrosPorPagina: 20, orden: 'DESC', canal: 0, registroInicial: 0 };
+    const empresaWO = String(this.cat()?.empresas[key(d.empresa)]?.['prefijo'] ?? '');
+    const mismaEmpresa = (x: any) => !x.empresa || !empresaWO || key(String(x.empresa)) === key(empresaWO);
     if (d.tipo === 'FV') {
-      const json = await this.woFetch('POST', '/documentos/listarDocumentoVenta', { ...base, filtros: [filtroTipo,
-        { atributo: 'numero', valor: String(d.numero), valor2: null, tipoFiltro: 0, tipoDato: 4, nombreColumna: null, valores: null, clase: null, operador: 0, subGrupo: 'filtro' }] });
-      const pre = key(d.prefijoWO);
-      return (this.lista(json) as any[]).find((x) => Number(x.numero) === d.numero
-        && key(typeof x.prefijo === 'object' && x.prefijo ? x.prefijo.nombre : x.prefijo) === pre
-        && (!x.empresa || key(typeof x.empresa === 'object' ? x.empresa.nombre : x.empresa) === key(d.empresa))) || null;
+      const doc = documentoWO(d).toUpperCase();
+      const porConcepto = await this.listarDocumentos('/documentos-venta', { tipoDocumento: 'FV', busqueda: doc });
+      const a = porConcepto.find((x) => mismaEmpresa(x) && String(x.concepto || '').toUpperCase().split(/\s+/).includes(doc));
+      if (a) return a;
+      if (d.numero === null) return null;
+      const porNumero = await this.listarDocumentos('/documentos-venta', { tipoDocumento: 'FV', prefijo: d.prefijoWO, numero: d.numero });
+      return porNumero.find((x) => mismaEmpresa(x) && Number(x.numero) === d.numero && key(String(x.prefijo ?? '')) === key(d.prefijoWO)
+        && (!x.prefijoExterno || key(String(x.prefijoExterno)) === key(d.prefijo))) || null;
     }
     // El concepto lleva el documento con el prefijo de World Office («PAGO DEUDA RCLA-2247»);
     // también se acepta la forma de Medifolios («RCL-A-2247») por si se cargó así antes.
-    const formas = new Set([d.documento.toUpperCase(), (d.numero !== null ? `${d.prefijoWO}-${d.numero}` : d.documento).toUpperCase()]);
-    const json = await this.woFetch('POST', '/contabilidad/listarDocContable', { ...base, filtros: [filtroTipo,
-      { atributo: 'concepto', valor: d.numero !== null ? String(d.numero) : d.documento, valor2: null, tipoFiltro: 1, tipoDato: 0, nombreColumna: null, valores: null, clase: null, operador: 0, subGrupo: 'filtro' }] });
-    return (this.lista(json) as any[]).find((x) => String(x.concepto || '').toUpperCase().split(/\s+/).some((t) => formas.has(t))) || null;
+    const formas = new Set([d.documento.toUpperCase(), documentoWO(d).toUpperCase()]);
+    const lista = await this.listarDocumentos('/documentos-contables', { tipoDocumento: 'RC', busqueda: d.numero !== null ? String(d.numero) : d.documento });
+    return lista.find((x) => mismaEmpresa(x) && String(x.concepto || '').toUpperCase().split(/\s+/).some((t) => formas.has(t))) || null;
   }
 
   private async yaExiste(d: DocumentoWO): Promise<EntidadCatalogo | null> {
@@ -399,28 +457,33 @@ export class WorldOfficeService {
         fila.payload = payload;
         if (opciones.verificarDuplicados) {
           const ex = await this.yaExiste(d);
-          if (ex) { fila.estado = 'YA EXISTE'; fila.idWO = ex.id; fila.detalle = 'Ya estaba en World Office: no se reenvió'; agregar(fila); continue; }
+          if (ex) { fila.estado = 'YA EXISTE'; fila.idWO = llaveDocumento(ex as any) || String(ex['llave'] ?? ''); fila.detalle = `Ya estaba en World Office (${ex['prefijo'] ?? ''}-${ex['numero'] ?? ''}): no se reenvió`; agregar(fila); continue; }
         }
         if (simular) { fila.estado = 'SIMULADO'; fila.detalle = 'Validado contra World Office; no se envió (simulación)'; agregar(fila); continue; }
 
         const meta = { documento: d.documento, tipo: d.tipo, valor: d.valor, fecha: d.fecha, empresa: d.empresaKey, cliente: d.cliente };
         enviado = true;
-        const resp = await this.woEscribir(d.tipo === 'FV' ? '/documentos/crearDocumentoVenta' : '/contabilidad/crearDocContable', payload, d.clave, meta);
+        const resp = await this.woEscribir(d.tipo === 'FV' ? '/documentos-venta' : '/documentos-contables', payload, d.clave, meta);
         const data = (resp && resp.data) || {};
-        fila.idWO = data.id || ''; fila.numeroWO = data.numero || '';
+        const llave = llaveDocumento(data);
+        fila.idWO = llave; fila.numeroWO = data.numero ?? '';
         const notas: string[] = [];
-        if (d.tipo === 'FV' && opciones.conservarNumero && fila.numeroWO && Number(fila.numeroWO) !== d.numero) notas.push(`OJO: WO asignó el número ${fila.numeroWO} y no ${d.numero}`);
-        if (d.tipo === 'RC') notas.push(`recibo ${d.documento} quedó con el consecutivo WO ${fila.numeroWO || '(sin número)'}`);
-        if (d.tipo === 'FV' && opciones.contabilizar && fila.idWO) {
-          try { await this.woEscribir('/documentos/contabilizarDocumento/' + fila.idWO, null, d.clave + '#contabilizar', meta); notas.push('contabilizada'); }
-          catch (e) { notas.push('creada pero NO contabilizada: ' + (e instanceof Error ? e.message : String(e))); }
+        notas.push(`${d.tipo === 'FV' ? 'factura' : 'recibo'} ${d.documento} quedó como ${data.prefijo || ''}-${data.numero ?? '(sin número)'} en World Office`);
+        if (data.estado === 'WARNING') notas.push('OJO: World Office lo creó con advertencias: ' + advertencias(data));
+        if (d.tipo === 'FV') {
+          const cont = data.contabilizacion || {};
+          if (cont.senContabilizado) notas.push('contabilizada');
+          else if (opciones.contabilizar && llave) {
+            try { await this.woEscribir(`/documentos-venta/${llave}/contabilizar`, null, d.clave + '#contabilizar', meta); notas.push('contabilizada'); }
+            catch (e) { notas.push('creada pero NO contabilizada: ' + (e instanceof Error ? e.message : String(e))); }
+          } else if (cont.mensaje) notas.push('sin contabilizar: ' + (cont.codigo ? `[${cont.codigo}] ` : '') + cont.mensaje);
         }
-        if (d.anulado && fila.idWO) {
-          try { await this.woEscribir((d.tipo === 'FV' ? '/documentos/anularDocumento/' : '/contabilidad/anularDocumento/') + fila.idWO, null, d.clave + '#anular', meta); notas.push('anulada'); }
+        if (d.anulado && llave) {
+          try { await this.woEscribir(`${d.tipo === 'FV' ? '/documentos-venta' : '/documentos-contables'}/${llave}/anular`, null, d.clave + '#anular', meta); notas.push('anulada'); }
           catch (e) { notas.push('creada pero NO anulada: ' + (e instanceof Error ? e.message : String(e))); }
         }
         fila.estado = notas.some((n) => /NO |OJO/.test(n)) ? 'CREADO CON NOVEDAD' : 'CREADO';
-        fila.detalle = (resp && resp.userMessage ? resp.userMessage + ' · ' : '') + notas.join(' · ');
+        fila.detalle = notas.join(' · ');
       } catch (e: any) {
         // 409 = el backend detectó que ese documento ya se había enviado (o se está enviando en otra sesión).
         fila.estado = e instanceof WoApiError && e.status === 409 ? 'YA ENVIADO' : enviado && sinConfirmacion(e) ? 'PENDIENTE DE CONFIRMAR' : 'ERROR';
@@ -442,50 +505,51 @@ export class WorldOfficeService {
   static claveNota(n: NotaContable): string { return `NOTA|${key(n.empresa)}|${n.prefijo}-${n.numero}`; }
 
   /**
-   * JSON de POST /contabilidad/crearDocContable para una nota (mismo servicio y estructura que los
-   * recibos de caja, con documentoTipo «NC»). Devuelve lo que falte en World Office.
+   * JSON de POST /documentos-contables con tipoDocumento «NC» (API V2; mismo servicio que los recibos).
+   * Devuelve lo que falte en World Office, o `soloPlantilla` cuando la nota no se puede enviar por la V2:
+   * la V2 lleva UN tercero en el encabezado (`terceroExterno`) y sus renglones no tienen tercero propio,
+   * así que una nota con un tercero distinto en cada línea (los pacientes) solo se carga con la plantilla.
    */
-  async armarNota(n: NotaContable, conservarNumero: boolean): Promise<{ payload?: any; falta?: string[] }> {
+  async armarNota(n: NotaContable, _conservarNumero = false): Promise<{ payload?: any; falta?: string[]; soloPlantilla?: string }> {
     const cat = this.cat(); if (!cat) return { falta: ['sin catálogos: conecta primero'] };
+    const terEncId = normId(n.tercero);
+    const otros = [...new Set(n.lineas.map((l) => normId(l.tercero)).filter((t) => t !== terEncId))];
+    if (otros.length) {
+      return { soloPlantilla: `La API V2 de World Office no permite un tercero distinto en cada renglón (esta nota tiene ${otros.length} tercero(s) distinto(s) al del encabezado ${n.tercero}). Cárgala con la plantilla de notas.` };
+    }
     const falta: string[] = [];
     const empresa = cat.empresas[key(n.empresa)]; if (!empresa) falta.push('empresa «' + n.empresa.trim() + '»');
     const pref = cat.prefijos.NC[key(n.prefijo)]; if (!pref) falta.push('prefijo de nota contable «' + n.prefijo + '»');
     const terEnc = await this.tercero(n.tercero); if (!terEnc) falta.push('tercero del encabezado ' + n.tercero);
-    const asientos: any[] = [];
-    const sinTercero = new Set<string>(), sinCuenta = new Set<string>(), sinCentro = new Set<string>();
+    const renglones: any[] = [];
+    const sinCuenta = new Set<string>(), sinCentro = new Set<string>(), exigeCentro = new Set<string>();
     for (const l of n.lineas) {
-      const cta = await this.cuenta(l.cuenta); if (!cta) { sinCuenta.add(l.cuenta); continue; }
-      const ter = await this.tercero(l.tercero); if (!ter) { sinTercero.add(l.tercero + (l.nombre ? ' ' + l.nombre : '')); continue; }
+      const cta = await this.cuenta(l.cuenta, 'NC'); if (!cta) { sinCuenta.add(l.cuenta); continue; }
       const centro = l.centroCosto ? cat.centros[key(l.centroCosto)] : null;
       if (l.centroCosto && !centro) { sinCentro.add(l.centroCosto); continue; }
-      const as: any = {
-        cuentaContableId: cta.id, concepto: l.concepto, terceroId: ter.id,
+      if (cta['senManejaCentroCosto'] && !centro) { exigeCentro.add(l.cuenta); continue; }
+      const ren: any = {
+        cuentaContable: String(cta['codigo']), concepto: l.concepto,
         valorDebito: l.debito || 0, valorCredito: l.credito || 0, fechaVencimiento: n.fecha,
       };
-      if (centro) as.centroCostosId = centro.id;
-      asientos.push(as);
+      if (centro) ren.centroCostos = String(centro['codigo']);
+      renglones.push(ren);
     }
-    sinCuenta.forEach((c) => falta.push('cuenta contable ' + c));
-    if (sinTercero.size) falta.push(`${sinTercero.size} paciente(s) que no existen (créalos con la plantilla de terceros): ${[...sinTercero].slice(0, 5).join(', ')}${sinTercero.size > 5 ? '…' : ''}`);
+    sinCuenta.forEach((c) => falta.push('cuenta contable ' + c + ' (no está activa o no se puede usar en NC)'));
     sinCentro.forEach((c) => falta.push('centro de costos «' + c + '»'));
+    exigeCentro.forEach((c) => falta.push('la cuenta ' + c + ' exige centro de costos'));
     if (falta.length) return { falta };
-    const payload: any = { documentoTipo: 'NC', fecha: n.fecha, empresaId: empresa.id, terceroId: terEnc!.id, prefijoId: pref.id, concepto: n.concepto, asientos };
-    if (conservarNumero) payload.numero = n.numero;
-    return { payload };
+    return { payload: { tipoDocumento: 'NC', fecha: n.fecha, empresa: String(empresa!['prefijo']), prefijo: String(pref!['nombre']),
+      terceroExterno: terEncId, concepto: n.concepto, renglones } };
   }
 
-  /** ¿Ya hay en World Office una nota con ese prefijo y número? */
+  /** ¿Ya hay en World Office una nota con ese prefijo y número? (GET /documentos-contables?tipoDocumento=NC&prefijo&numero) */
   private async notaExistente(n: NotaContable): Promise<EntidadCatalogo | null> {
-    const filtro = (atributo: string, valor: string, tipoDato: number) => ({ atributo, valor, valor2: null, tipoFiltro: 0, tipoDato, nombreColumna: null, valores: null, clase: null, operador: 0, subGrupo: 'filtro' });
     try {
-      const json = await this.woFetch('POST', '/contabilidad/listarDocContable', {
-        columnaOrdenar: 'id', pagina: 0, registrosPorPagina: 20, orden: 'DESC', canal: 0, registroInicial: 0,
-        filtros: [filtro('documentoTipo.codigoDocumento', 'NC', 0), filtro('numero', String(n.numero), 4)],
-      });
-      const pre = key(n.prefijo);
-      return (this.lista(json) as any[]).find((x) => Number(x.numero) === n.numero
-        && key(typeof x.prefijo === 'object' && x.prefijo ? x.prefijo.nombre : x.prefijo) === pre
-        && (!x.empresa || key(typeof x.empresa === 'object' ? x.empresa.nombre : x.empresa) === key(n.empresa))) || null;
+      const empresaWO = String(this.cat()?.empresas[key(n.empresa)]?.['prefijo'] ?? '');
+      const lista = await this.listarDocumentos('/documentos-contables', { tipoDocumento: 'NC', prefijo: n.prefijo, numero: n.numero });
+      return lista.find((x) => Number(x.numero) === n.numero && key(String(x.prefijo ?? '')) === key(n.prefijo)
+        && (!x.empresa || !empresaWO || key(String(x.empresa)) === key(empresaWO))) || null;
     } catch (e) {
       if (esSinRegistros(e)) return null;
       const msg = 'No se pudo verificar si la nota ya existe (' + (e instanceof Error ? e.message : String(e)) + '). Se detuvo el envío para no duplicar.';
@@ -493,7 +557,7 @@ export class WorldOfficeService {
     }
   }
 
-  /** Simula o crea las notas en World Office (POST /contabilidad/crearDocContable), con bitácora e historial. */
+  /** Simula o crea las notas en World Office (POST /documentos-contables, tipo NC), con bitácora e historial. */
   async enviarNotas(simular: boolean, notas: NotaContable[], opciones: { conservarNumero: boolean; verificarDuplicados: boolean },
     onProgreso?: (i: number, total: number, doc: string) => void): Promise<{ ok: number; total: number; detenido: string | null; creadas: NotaContable[] }> {
     const nuevoLog: FilaBitacora[] = [];
@@ -513,22 +577,25 @@ export class WorldOfficeService {
       try {
         const prev = previos[clave];
         if (prev && prev.creado) { fila.estado = 'YA ENVIADO'; fila.idWO = prev.idWO ?? ''; fila.detalle = `Enviada el ${String(prev.fecha).slice(0, 16).replace('T', ' ')} (historial)`; agregar(fila); continue; }
-        const { payload, falta } = await this.armarNota(n, opciones.conservarNumero);
+        const { payload, falta, soloPlantilla } = await this.armarNota(n, opciones.conservarNumero);
+        if (soloPlantilla) { fila.estado = 'SOLO PLANTILLA'; fila.detalle = soloPlantilla; agregar(fila); continue; }
         if (falta) { fila.estado = 'FALTA EN WO'; fila.detalle = 'No existe en World Office: ' + falta.join('; '); agregar(fila); continue; }
         fila.payload = payload;
         if (opciones.verificarDuplicados) {
           const ex = await this.notaExistente(n);
-          if (ex) { fila.estado = 'YA EXISTE'; fila.idWO = ex.id; fila.detalle = 'Ya estaba en World Office: no se reenvió'; agregar(fila); continue; }
+          if (ex) { fila.estado = 'YA EXISTE'; fila.idWO = llaveDocumento(ex as any) || String(ex['llave'] ?? ''); fila.detalle = `Ya estaba en World Office (${ex['prefijo'] ?? ''}-${ex['numero'] ?? ''}): no se reenvió`; agregar(fila); continue; }
         }
         if (simular) { fila.estado = 'SIMULADO'; fila.detalle = `Validada contra World Office (${n.lineas.length} líneas); no se envió (simulación)`; agregar(fila); continue; }
         const meta = { documento, tipo: 'NC', valor, fecha: n.fecha, empresa: key(n.empresa), cliente: n.tercero };
         enviado = true;
-        const resp = await this.woEscribir('/contabilidad/crearDocContable', payload, clave, meta);
+        const resp = await this.woEscribir('/documentos-contables', payload, clave, meta);
         const data = (resp && resp.data) || {};
-        fila.idWO = data.id || ''; fila.numeroWO = data.numero || '';
-        const ojo = opciones.conservarNumero && fila.numeroWO && Number(fila.numeroWO) !== n.numero ? `OJO: World Office le asignó el número ${fila.numeroWO} y no ${n.numero}` : '';
-        fila.estado = ojo ? 'CREADO CON NOVEDAD' : 'CREADO';
-        fila.detalle = (resp && resp.userMessage ? resp.userMessage : 'Creada') + (ojo ? ' · ' + ojo : '');
+        fila.idWO = llaveDocumento(data); fila.numeroWO = data.numero ?? '';
+        // La V2 no deja fijar el número: World Office pone el consecutivo del prefijo. Si no coincide, se avisa.
+        const ojo = fila.numeroWO !== '' && Number(fila.numeroWO) !== n.numero ? `OJO: World Office le asignó el número ${fila.numeroWO} y no ${n.numero}` : '';
+        const adv = data.estado === 'WARNING' ? 'OJO: creada con advertencias: ' + advertencias(data) : '';
+        fila.estado = ojo || adv ? 'CREADO CON NOVEDAD' : 'CREADO';
+        fila.detalle = ['Creada', ojo, adv].filter(Boolean).join(' · ');
         creadas.push(n);
       } catch (e: any) {
         fila.estado = e instanceof WoApiError && e.status === 409 ? 'YA ENVIADO' : enviado && sinConfirmacion(e) ? 'PENDIENTE DE CONFIRMAR' : 'ERROR';
@@ -570,7 +637,7 @@ export class WorldOfficeService {
     try {
       const prev: RegistroHistorialWO[] = JSON.parse(localStorage.getItem(LS_HISTORIAL) || '[]');
       const nuevos: RegistroHistorialWO[] = filas.filter((f) => !/SIMULADO|SOLO PLANTILLA/.test(f.estado)).map((f) => ({
-        fecha: new Date().toISOString(), clave: '', ruta: f.tipo === 'FV' ? '/documentos/crearDocumentoVenta' : '/contabilidad/crearDocContable',
+        fecha: new Date().toISOString(), clave: '', ruta: f.tipo === 'FV' ? '/documentos-venta' : '/documentos-contables',
         ok: /CREADO/.test(f.estado), creado: /CREADO/.test(f.estado), idWO: f.idWO || null, numeroWO: f.numeroWO || null,
         mensaje: `${f.estado}: ${f.detalle}`, meta: { documento: f.documento, valor: f.valor },
       }));
@@ -660,10 +727,22 @@ export function fechaLocal(iso: string): string {
 
 /** Nombre legible de la operación registrada en el historial. */
 export function operacionDe(ruta: string): string {
-  if (/crearDocumentoVenta/.test(ruta)) return 'Crear factura';
-  if (/crearDocContable/.test(ruta)) return 'Crear recibo / nota';
+  // V1 (historial anterior) y V2.
+  if (/crearDocumentoVenta|^\/documentos-venta$/.test(ruta)) return 'Crear factura';
+  if (/crearDocContable|^\/documentos-contables$/.test(ruta)) return 'Crear recibo / nota';
   if (/contabilizar/.test(ruta)) return 'Contabilizar';
   if (/anular/.test(ruta)) return 'Anular';
   if (/cruzar/.test(ruta)) return 'Cruzar';
   return ruta;
+}
+
+/** Documento de Medifolios con el prefijo de World Office («R-16805», «RCLA-2247»): va en el concepto. */
+export function documentoWO(d: { prefijoWO: string; numero: number | null; documento: string }): string {
+  return d.numero !== null && d.numero !== undefined ? `${d.prefijoWO}-${d.numero}` : d.documento;
+}
+
+/** Códigos de advertencia por renglón de una respuesta V2 con estado WARNING. */
+function advertencias(data: any): string {
+  const r = (Array.isArray(data?.renglones) ? data.renglones : []).map((x: any, i: number) => (x && x.codigoError ? `renglón ${i + 1}: código ${x.codigoError}` : '')).filter(Boolean);
+  return r.join(', ') || 'sin detalle';
 }

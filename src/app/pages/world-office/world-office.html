@@ -46,12 +46,8 @@
 
   <div class="filters" style="margin-top:12px;">
     <label style="margin:0;display:flex;align-items:center;gap:6px;text-transform:none;font-size:12px;">
-      <input type="checkbox" style="width:auto;" [checked]="conservarNumero()" (change)="conservarNumero.set($any($event.target).checked)" />
-      Conservar el número de Medifolios (R-15993 → 15993)
-    </label>
-    <label style="margin:0;display:flex;align-items:center;gap:6px;text-transform:none;font-size:12px;">
       <input type="checkbox" style="width:auto;" [checked]="contabilizar()" (change)="contabilizar.set($any($event.target).checked)" />
-      Contabilizar las facturas al crearlas
+      Contabilizar las facturas si World Office no lo hizo al crearlas
     </label>
     <label style="margin:0;display:flex;align-items:center;gap:6px;text-transform:none;font-size:12px;">
       <input type="checkbox" style="width:auto;" [checked]="verificarDuplicados()" (change)="verificarDuplicados.set($any($event.target).checked)" />
@@ -59,7 +55,7 @@
     </label>
     <label style="margin:0;display:flex;align-items:center;gap:6px;text-transform:none;font-size:12px;">
       <input type="checkbox" style="width:auto;" [checked]="basico()" (change)="basico.set($any($event.target).checked)" />
-      Facturas solo con los campos básicos (prueba del «ERROR: 003»)
+      Facturas solo con los campos obligatorios (diagnóstico)
     </label>
     <label style="margin:0;display:flex;align-items:center;gap:6px;text-transform:none;font-size:12px;">
       <input type="checkbox" style="width:auto;" [checked]="verExcluidos()" (change)="verExcluidos.set($any($event.target).checked)" />
@@ -67,6 +63,11 @@
     </label>
   </div>
 
+  <p class="hint">
+    API V2 de World Office: World Office pone el número de cada documento (el consecutivo del prefijo); el documento
+    de Medifolios queda en el concepto (p. ej. «PAGO DEL DÍA R-16805») y con él se detectan los duplicados.
+    Las facturas no se envían a la DIAN desde aquí: ya se emitieron electrónicamente desde Medifolios.
+  </p>
   <p class="hint">{{ mensaje() }}</p>
 
   @if (prep()) {

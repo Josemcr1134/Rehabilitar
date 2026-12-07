@@ -212,13 +212,15 @@ export interface PreparacionWO {
   porEmpresaForma: Record<string, number>;
 }
 
-export interface EntidadCatalogo { id: number | string; [k: string]: unknown }
+/** Registro de un catálogo o consulta de World Office. En la API V2 no hay id: se identifica por código / prefijo / nombre. */
+export interface EntidadCatalogo { id?: number | string; [k: string]: unknown }
 
 export interface CatalogosWO {
   empresas: Record<string, EntidadCatalogo>;
   /** NC = notas de contabilidad (AP, APL, AE, AEL, APR, APLR…), usadas por la pestaña «Notas contables». */
   prefijos: { FV: Record<string, EntidadCatalogo>; RC: Record<string, EntidadCatalogo>; NC: Record<string, EntidadCatalogo> };
   formasVenta: Record<string, EntidadCatalogo>;
+  /** Solo V1: en la API V2 los renglones contables no llevan forma de pago (queda vacío). */
   formasContables: Record<string, EntidadCatalogo>;
   monedas: Record<string, EntidadCatalogo>;
   bodegas: Record<string, EntidadCatalogo>;
@@ -254,10 +256,11 @@ export interface RegistroHistorialWO {
 }
 
 export interface OpcionesEnvio {
+  /** Solo V1. En la API V2 World Office asigna el número y este valor se ignora. */
   conservarNumero: boolean;
   /**
-   * Factura solo con los campos básicos del servicio crearDocumentoVenta (sin concepto de encabezado,
-   * prefijo/número externo ni valorTotal del renglón). Sirve para aislar el «ERROR: 003 · Error inesperado».
+   * Factura solo con los campos obligatorios de POST /documentos-venta (V2) más el concepto
+   * (sin moneda, TRM, descuento ni concepto del renglón). Sirve para aislar un error de World Office.
    */
   basico?: boolean;
   contabilizar: boolean;

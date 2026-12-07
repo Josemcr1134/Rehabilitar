@@ -166,14 +166,13 @@
     @if (notas().length) {
       <div class="subtitulo">Enviar a World Office</div>
       <p class="hint">
-        Crea las notas directamente en World Office por la API (igual que las facturas y recibos de la otra pestaña).
-        Simula primero: valida empresa, prefijo, cuentas, pacientes y centros de costos sin crear nada.
+        Crea las notas directamente en World Office por la API V2 (igual que las facturas y recibos de la otra pestaña).
+        Simula primero: valida empresa, prefijo, cuentas y centros de costos sin crear nada.
+        Ojo: en la API V2 la nota lleva un solo tercero (el del encabezado) y sus líneas no tienen tercero propio.
+        Las notas con un paciente distinto en cada línea quedan «SOLO PLANTILLA»: cárgalas con la plantilla de notas.
+        World Office pone el número de la nota (el consecutivo del prefijo); si no coincide con el de aquí, la bitácora lo avisa.
       </p>
       <div class="filters">
-        <label class="rango">
-          <input type="checkbox" style="width:auto;" [checked]="conservarNumero()" (change)="conservarNumero.set($any($event.target).checked)" />
-          Conservar el número de la nota (APL 406 → 406)
-        </label>
         <label class="rango">
           <input type="checkbox" style="width:auto;" [checked]="verificarDuplicados()" (change)="verificarDuplicados.set($any($event.target).checked)" />
           Verificar duplicados antes de enviar

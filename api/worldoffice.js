@@ -5,20 +5,26 @@
    El navegador NUNCA ve el token de World Office: vive en la variable de entorno
    WO_API_TOKEN del proyecto en Vercel y solo esta función lo usa.
 
+   Desde diciembre de 2026 usa la API V2 de World Office (la V1 fue deshabilitada):
+     https://apiplus.worldoffice.cloud/api/externa/v2
+   Contrato: OpenAPI «World Office API V2» 2.0 (docs/world-office-api-v2.json).
+
    Variables de entorno (Vercel › Settings › Environment Variables):
-     WO_API_TOKEN       (obligatoria) token de World Office › Panel Seguridad › Usuarios API
+     WO_API_TOKEN       (obligatoria) token de la API V2 de World Office
+                        (World Office › Configuración › API › generar token).
+                        Se envía tal cual en la cabecera Authorization, SIN prefijo.
      APP_ACCESS_KEY     (obligatoria) clave que la app envía en la cabecera x-rehabilitar-clave.
                         Sin ella, cualquiera que conozca la URL podría crear documentos.
      KV_REST_API_URL    (opcional) Upstash Redis / Vercel KV para el historial compartido
      KV_REST_API_TOKEN  (opcional)   y el bloqueo de duplicados en el servidor.
-     WO_API_BASE        (opcional) por defecto https://api.worldoffice.cloud/api/v1
+     WO_API_BASE_V2     (opcional) por defecto https://apiplus.worldoffice.cloud/api/externa/v2
 
    Acciones (POST JSON salvo indicación):
      GET  ?accion=estado                 → configuración disponible (sin revelar secretos)
      POST {accion:'consultar', metodo, ruta, cuerpo}
-                                          → lecturas a WO (listar*, consultas por código/ID)
+                                          → lecturas a WO (catálogos, terceros, listados)
      POST {accion:'enviar', metodo, ruta, cuerpo, clave, meta, forzar?}
-                                          → escrituras a WO (crear/contabilizar/anular/cruzar).
+                                          → escrituras a WO (crear/contabilizar/anular).
                                             Con `clave` (ej. "REHABILITAR|R-15993") bloquea
                                             duplicados y guarda el resultado en el historial.
      GET  ?accion=historial[&limite=200]  → últimos envíos
@@ -30,33 +36,33 @@
    ============================================================================ */
 'use strict';
 
-const WO_BASE = (process.env.WO_API_BASE || 'https://api.worldoffice.cloud/api/v1').replace(/\/+$/, '');
+const WO_BASE = (process.env.WO_API_BASE_V2 || 'https://apiplus.worldoffice.cloud/api/externa/v2').replace(/\/+$/, '');
+
+/* Partes de las rutas V2. Sin «.», «/» ni «%» dentro de un segmento: así no se puede salir de la API. */
+const SEG = '[A-Za-z0-9_\\-]{1,40}';                       // identificación, código, prefijo
+const LLAVE = `${SEG}\\/(?:FV|RC|NC)\\/${SEG}\\/\\d{1,12}`;     // empresa/tipo/prefijo/número
+const QUERY = '(?:\\?[A-Za-z0-9_.\\-=&%+]{0,600})?';           // filtros y paginación
+const r = (txt) => new RegExp('^' + txt + '$');
 
 /* Lista blanca: [método, expresión de ruta, tipo]. 'lectura' no modifica nada en WO. */
 const RUTAS = [
-  ['POST', /^\/empresas\/listarEmpresas$/,                         'lectura'],
-  ['POST', /^\/documentosTipos\/listarPrefijoDocumento$/,          'lectura'],
-  ['POST', /^\/formasDePago\/listarFormaPagoDocumento$/,           'lectura'],
-  ['POST', /^\/contabilidad\/listarFormasPagoContable$/,           'lectura'],
-  ['POST', /^\/monedas\/listarMonedas$/,                           'lectura'],
-  ['POST', /^\/bodegas\/listarBodega$/,                            'lectura'],
-  ['POST', /^\/centrosDeCosto\/listarCentroCosto$/,                'lectura'],
-  ['POST', /^\/documentos\/listarDocumentoVenta$/,                 'lectura'],
-  ['POST', /^\/contabilidad\/listarDocContable$/,                  'lectura'],
-  ['POST', /^\/contabilidad\/cuentasPorCobrar\/\d+\/\d+$/,         'lectura'],
-  ['GET',  /^\/terceros\/identificacion\/[\w.\-]{1,30}$/,          'lectura'],
-  ['GET',  /^\/inventarios\/consultaCodigo\/[\w.\-]{1,30}$/,       'lectura'],
-  ['GET',  /^\/cuentasContables\/consultaCodigo\/\d{1,12}$/,       'lectura'],
-  ['GET',  /^\/documentos\/getDocumentoId\/\d+$/,                  'lectura'],
-  ['GET',  /^\/contabilidad\/consultar\/\d+$/,                     'lectura'],
-  ['POST', /^\/documentos\/crearDocumentoVenta$/,                  'escritura'],
-  ['POST', /^\/documentos\/contabilizarDocumento\/\d+$/,           'escritura'],
-  ['POST', /^\/documentos\/anularDocumento\/\d+$/,                 'escritura'],
-  ['POST', /^\/contabilidad\/crearDocContable$/,                   'escritura'],
-  ['POST', /^\/contabilidad\/anularDocumento\/\d+$/,               'escritura'],
-  ['GET',  /^\/contabilidad\/cuentasPorCobrar\/documento\/\d+\/tercero\/\d+\/cruzarCuentas\/\d+(,\d+)*$/, 'escritura']
+  ['GET',  r('\\/global\\/empresas' + QUERY),                                  'lectura'],
+  ['GET',  r('\\/global\\/prefijos-documento' + QUERY),                        'lectura'],
+  ['GET',  r('\\/global\\/formas-pago' + QUERY),                               'lectura'],
+  ['GET',  r('\\/global\\/monedas' + QUERY),                                   'lectura'],
+  ['GET',  r('\\/global\\/bodegas' + QUERY),                                   'lectura'],
+  ['GET',  r('\\/global\\/centros-costo' + QUERY),                             'lectura'],
+  ['GET',  r('\\/terceros\\/' + SEG),                                          'lectura'],
+  ['GET',  r('\\/inventarios\\/' + SEG),                                       'lectura'],
+  ['GET',  r('\\/documentos-contables\\/cuentas-contables\\/(?:RC|NC)' + QUERY), 'lectura'],
+  ['GET',  r('\\/documentos-venta' + QUERY),                                     'lectura'],
+  ['GET',  r('\\/documentos-contables' + QUERY),                                 'lectura'],
+  ['POST', r('\\/documentos-venta'),                                             'escritura'],
+  ['POST', r('\\/documentos-contables'),                                         'escritura'],
+  ['POST', r('\\/documentos-venta\\/' + LLAVE + '\\/(?:contabilizar|anular)'),    'escritura'],
+  ['POST', r('\\/documentos-contables\\/' + LLAVE + '\\/anular'),                'escritura'],
 ];
-const RUTAS_CREACION = /^\/(documentos\/crearDocumentoVenta|contabilidad\/crearDocContable)$/;
+const RUTAS_CREACION = /^\/(documentos-venta|documentos-contables)$/;
 
 /* ---------------------------------------------------------------------------
    Historial / duplicados en Upstash Redis (Vercel KV) por su API REST.
@@ -128,25 +134,43 @@ function rutaPermitida(metodo, ruta){
   return r ? r[2] : null;
 }
 
+/* V2: el token va tal cual en Authorization, sin «WO » ni «Bearer » (contrato woAuth). Si alguien
+   pegó el token con el prefijo de la V1, se le quita para no fallar por eso. */
+function tokenWO(){ return String(process.env.WO_API_TOKEN || '').trim().replace(/^(WO|Bearer)\s+/i, ''); }
+
 async function llamarWO(metodo, ruta, cuerpo){
   const r = await fetch(WO_BASE + ruta, {
     method: metodo,
-    headers: {Authorization: 'WO ' + process.env.WO_API_TOKEN, 'Content-Type':'application/json', Accept:'application/json'},
+    headers: {Authorization: tokenWO(), 'Content-Type':'application/json', Accept:'application/json'},
     body: metodo === 'GET' || cuerpo === undefined || cuerpo === null ? undefined : JSON.stringify(cuerpo)
   });
   const txt = await r.text();
   let json = null; try{ json = JSON.parse(txt); }catch(e){}
   return {status: r.status, ok: r.ok, json, texto: json ? undefined : txt.slice(0, 500)};
 }
-/* World Office suele responder un código corto en userMessage («ERROR: 003») y el motivo real en
-   developerMessage, message, errors o data: se juntan todos para que la bitácora diga qué pasó. */
+/* Errores de la V2:
+   - 400/401/429/500/503: {success:false, code, message, details:[{field, code, message}], requestId}
+   - 422 de documentos:   {documento:null, error:{encabezado:[{codigo,mensaje}], renglones:[{renglonNumero,codigo,mensaje}]}, requestId}
+   Se arma un texto con código y motivo de cada error para la bitácora. */
 function mensajeWO(r){
   const j = r.json || {};
-  const txt = (v) => v == null || v === '' ? '' : typeof v === 'string' ? v : JSON.stringify(v);
-  const partes = [j.userMessage, j.detail, j.title, j.message, j.developerMessage, j.errors, j.errores, j.error,
-    typeof j.data === 'string' || Array.isArray(j.data) ? j.data : null].map(txt).filter(Boolean);
-  const unicas = [...new Set(partes)];
-  return (unicas.join(' · ') || r.texto || ('HTTP ' + r.status)).slice(0, 1500);
+  const partes = [];
+  const cod = (c) => c ? `[${c}] ` : '';
+  if(j.message || j.code) partes.push(cod(j.code) + (j.message || ''));
+  (Array.isArray(j.details) ? j.details : []).forEach(d => partes.push(cod(d.code) + (d.field ? d.field + ': ' : '') + (d.message || '')));
+  const e = j.error && typeof j.error === 'object' ? j.error : null;
+  if(e){
+    (Array.isArray(e.encabezado) ? e.encabezado : []).forEach(x => partes.push(cod(x.codigo) + (x.mensaje || '')));
+    (Array.isArray(e.renglones) ? e.renglones : []).forEach(x => partes.push(cod(x.codigo) + (x.mensaje || ('Renglón ' + (x.renglonNumero ?? '')))));
+  } else if(typeof j.error === 'string') partes.push(j.error);
+  const unicas = [...new Set(partes.map(x => String(x).trim()).filter(Boolean))];
+  const id = j.requestId ? ` (requestId ${j.requestId})` : '';
+  return ((unicas.join(' · ') || r.texto || ('HTTP ' + r.status)) + id).slice(0, 1500);
+}
+/* Llave V2 de un documento creado: empresa/tipo/prefijo/número (sin prefijo se usa «-»). */
+function llaveDe(d){
+  if(!d || d.numero === undefined || d.numero === null || !d.empresa || !d.tipoDocumento) return null;
+  return [d.empresa, d.tipoDocumento, d.prefijo || '-', d.numero].join('/');
 }
 
 /* --------------------------------------------------------------------------- */
@@ -221,8 +245,8 @@ async function handler(req, res){
     const data = (r.json && r.json.data) || {};
     const entrada = {
       fecha: new Date().toISOString(), clave, ruta, metodo, ok: r.ok, status: r.status,
-      creado: esCreacion && r.ok, idWO: data.id || null, numeroWO: data.numero || null,
-      mensaje: r.ok ? ((r.json && r.json.userMessage) || 'OK') : mensajeWO(r),
+      creado: esCreacion && r.ok, idWO: llaveDe(data), numeroWO: data.numero ?? null,
+      mensaje: r.ok ? (data.estado === 'WARNING' ? 'Creado con advertencias' : 'OK') : mensajeWO(r),
       meta: body.meta && typeof body.meta === 'object' ? body.meta : undefined
     };
     if(clave || esCreacion){ try{ await registrar(entrada); }catch(e){ entrada.historialError = e.message; } }
@@ -234,4 +258,4 @@ async function handler(req, res){
 }
 module.exports = handler;
 module.exports.default = handler;
-module.exports._interno = {rutaPermitida, RUTAS};
+module.exports._interno = {rutaPermitida, RUTAS, mensajeWO, llaveDe, tokenWO};
