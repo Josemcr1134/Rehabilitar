@@ -63,8 +63,10 @@ describe('Plantillas oficiales de World Office', () => {
     const deuda = p.recibos[1];
     expect(deuda.abonaA).toBe('FV R 90');
     expect(deuda.envioAPI).toBe(false);
-    expect(deuda.concepto).toBe('PAGO DEUDA RCR-A-12');
-    expect(deuda.avisos.join(' ')).toMatch(/más de 4 caracteres/);
+    expect(deuda.concepto).toBe('PAGO DEUDA RCRA-12');
+    expect(p.recibos[0].avisos.join(' ')).not.toMatch(/forma de pago contable/);
+    expect(deuda.prefijoWO).toBe('RCRA');
+    expect(deuda.avisos.join(' ')).not.toMatch(/más de 4 caracteres/);
     expect(p.controles.every((c) => c.ok)).toBe(true);
   });
 
@@ -87,7 +89,7 @@ describe('Plantillas oficiales de World Office', () => {
     expect(enc.getCell('D2').numFmt).toBe('dd/mm/yyyy');
 
     const mov = filas(wb.getWorksheet('Movimientos de Inventarios')!);
-    expect(mov[0].slice(3, 12)).toEqual(['01', 'principal', 'und', 1, 0, 32000, 0, 'PAGO DEL DÍA', 'Particulares']);
+    expect(mov[0].slice(3, 12)).toEqual(['01', 'Principal', 'und', 1, 0, 32000, 0, 'PAGO DEL DÍA', 'Particulares']);
     expect(mov[1][3]).toBe('05');
     expect(mov[1][11]).toBe('Sura Póliza');
 
@@ -103,7 +105,8 @@ describe('Plantillas oficiales de World Office', () => {
     expect(wb.worksheets.map((w) => w.name)).toEqual(['Encabezados', 'Detalles Contables', 'Listas']);
 
     const enc = filas(wb.getWorksheet('Encabezados')!);
-    expect(enc.map((r) => r[5])).toEqual(['ANTICIPO ANTR-5', 'PAGO DEUDA RCR-A-12']);
+    expect(enc.map((r) => r[5])).toEqual(['ANTICIPO ANTR-5', 'PAGO DEUDA RCRA-12']);
+    expect(enc.map((r) => r[1])).toEqual(['ANTR', 'RCRA']);
     expect(enc[0][4]).toBe(444);
 
     const det = filas(wb.getWorksheet('Detalles Contables')!);
@@ -112,6 +115,10 @@ describe('Plantillas oficiales de World Office', () => {
       [11200505, 80000, null], [28051501, null, 80000], [11200506, 19400, null], [13050501, null, 19400],
     ]);
     expect(det[3][8]).toBe('FV R 90');
+    // Débito al banco por transferencia: «Forma de Pago» = Transferencia (como la plantilla que World Office acepta).
+    expect(det[0][15]).toBe('Tarjeta de Crédito');
+    expect(det[2][15]).toBe('Transferencia');
+    expect(det[3][15] ?? null).toBeNull();
     const debitos = det.reduce((s, r) => s + Number(r[6] || 0), 0), creditos = det.reduce((s, r) => s + Number(r[7] || 0), 0);
     expect(debitos).toBe(creditos);
   });
@@ -119,5 +126,31 @@ describe('Plantillas oficiales de World Office', () => {
   it('se detiene con un mensaje claro si la plantilla cambió', async () => {
     const cambiada = await plantillaSimulada({ ...COLUMNAS_RECIBO, 'Encabezados': ['Empresa *', 'Prefijo', 'Otra columna'] });
     await expect(llenarPlantillaRecibo(cambiada, [])).rejects.toThrow(/La plantilla de World Office cambió/);
+  });
+
+  it('un recibo que abona a 3 facturas sale con 1 débito y 3 créditos, cada uno con su «Abona A», en las mismas columnas', async () => {
+    const caja = [
+      fila({ documento: 'COPG-1567', id: '777', entidad: 'COOMEVA MEDICINA PREPAGADA SA 2024', formaPago: 'CREDITO-DEUDA', valor: 15900, itemsRaw: 'FISIOTERAPIA COOMEVA TAR 31.500 PAC 15.900 ENT 15.600' }),
+      fila({ documento: 'COPG-1743', id: '777', entidad: 'COOMEVA MEDICINA PREPAGADA SA 2024', formaPago: 'CREDITO-DEUDA', valor: 34100, itemsRaw: 'FISIOTERAPIA COOMEVA TAR 50.000 PAC 34.100 ENT 15.900' }),
+      fila({ documento: 'COPG-1800', id: '777', entidad: 'COOMEVA MEDICINA PREPAGADA SA 2024', formaPago: 'CREDITO-DEUDA', valor: 50000, itemsRaw: 'FISIOTERAPIA COOMEVA TAR 70.000 PAC 50.000 ENT 20.000' }),
+      fila({ documento: 'RCR-A-20', id: '777', entidad: 'COOMEVA MEDICINA PREPAGADA SA 2024', formaPago: 'PAGO DE DEUDA EFECTIVO', valor: 100000,
+        itemsRaw: 'ABONO DOCUMENTO COPG-1567\nABONO DOCUMENTO COPG-1743\nABONO DOCUMENTO COPG-1800' }),
+    ];
+    const p = prepararDocumentos(caja);
+    const plantilla = await plantillaSimulada(COLUMNAS_RECIBO);
+    const wb = new ExcelJS.Workbook();
+    await wb.xlsx.load(await llenarPlantillaRecibo(plantilla, p.recibos));
+    const det = wb.getWorksheet('Detalles Contables')!;
+    expect((det.getRow(1).values as unknown[]).slice(1)).toEqual(COLUMNAS_RECIBO['Detalles Contables']);
+    const rc = filas(det).filter((r) => r[2] === 20);
+    expect(p.excepciones.map((e) => e.motivo)).toEqual([]);
+    // Columnas: 4 cuenta · 7 Débito* · 8 Crédito* · 9 Abona A · 10 Abona a Documento · 16 Forma de Pago
+    expect(rc.map((r) => [r[3], r[6] ?? null, r[7] ?? null, r[8] ?? null, r[9] ?? null, r[15] ?? null])).toEqual([
+      [11050503, 100000, null, null, null, 'Efectivo'],
+      [13050501, null, 15900, 'FV COPG 1567', null, null],
+      [13050501, null, 34100, 'FV COPG 1743', null, null],
+      [13050501, null, 50000, 'FV COPG 1800', null, null],
+    ]);
+    expect(wb.worksheets.map((w) => w.name)).toEqual(['Encabezados', 'Detalles Contables', 'Listas']);
   });
 });

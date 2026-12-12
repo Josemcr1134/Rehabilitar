@@ -37,6 +37,22 @@ export interface WoConfig {
    * que mientras esté en false esos recibos van SOLO en la plantilla Excel.
    */
   recibosDeudaPorAPI: boolean;
+  /**
+   * Valores fijos para crear pacientes nuevos con la plantilla oficial de terceros
+   * (public/plantillas-wo/PlantillaTerceros.xlsx). Los textos deben ser EXACTAMENTE
+   * los de la hoja oculta LISTAS de esa plantilla. `ciudadPorDefecto` vacío obliga
+   * a escribir la ciudad en pantalla.
+   */
+  terceros: {
+    tipoIdentificacionPersona: string;
+    tipoTercero: string;
+    tipoContribuyentePersona: string;
+    tipoContribuyenteEmpresa: string;
+    clasificacionImpuesto: string;
+    tipoDireccion: string;
+    nombreDireccion: string;
+    ciudadPorDefecto: string;
+  };
 }
 
 export const WO_CONFIG: WoConfig = {
@@ -50,9 +66,10 @@ export const WO_CONFIG: WoConfig = {
   prefijosFactura: ['R', 'COPG', 'COPL'],
   prefijosReciboAnticipo: ['ANTR', 'ANTL'],
   prefijosReciboDeuda: ['RCR-A', 'RCL-A'],
-  prefijoWO: {},
+  // En World Office los recibos de abono a deuda se llaman sin guion (confirmado por contabilidad, 2026-10-19).
+  prefijoWO: { 'RCR-A': 'RCRA', 'RCL-A': 'RCLA' },
   monedaCodigo: 'COP',
-  bodega: 'principal',
+  bodega: 'Principal',
   unidadMedida: 'und',
   formaPagoDetalle: 'XEfectivo ',
   conceptoReciboAnticipo: 'ANTICIPO',
@@ -66,11 +83,25 @@ export const WO_CONFIG: WoConfig = {
   },
   cuentaCreditoAnticipo: '28051501',
   cuentaCreditoDeuda: '13050501',
+  // «Forma de Pago» de la fila débito en la plantilla de recibos (lista oculta «Listas»:
+  // Bono, Cheque, Efectivo, Letra de Cambio, Pagaré, Tarjeta Débito, Tarjeta de Crédito, Transferencia).
+  // Transferencia: según la plantilla que contabilidad sí carga (2026-10-19). Tarjeta: en World Office la
+  // forma de pago «Tarjeta» (usada en FV y RC) pertenece al grupo «Tarjeta Crédito» (2026-10-19).
   formaPagoContable: {
-    EFECTIVO: 'Efectivo', TARJETA: null, 'TRANSFERENCIA A DAVIVIENDA': null,
-    TRANSFERENCIA_BANCOLOMBIA_REHABILITAR: null, TRANSFERENCIA_BANCOLOMBIA_LILIAN: null,
+    EFECTIVO: 'Efectivo', TARJETA: 'Tarjeta de Crédito', 'TRANSFERENCIA A DAVIVIENDA': 'Transferencia',
+    TRANSFERENCIA_BANCOLOMBIA_REHABILITAR: 'Transferencia', TRANSFERENCIA_BANCOLOMBIA_LILIAN: 'Transferencia',
   },
   recibosDeudaPorAPI: false,
+  terceros: {
+    tipoIdentificacionPersona: 'Cédula de ciudadanía',
+    tipoTercero: 'Cliente',
+    tipoContribuyentePersona: 'Persona Natural No Responsable del IVA',
+    tipoContribuyenteEmpresa: 'Persona Jurídica',
+    clasificacionImpuesto: 'Normal',
+    tipoDireccion: 'Casa',
+    nombreDireccion: 'Principal',
+    ciudadPorDefecto: '',
+  },
 };
 
 export interface ReglaTablaA { grupo: 'PAGO' | 'CREDITO' | 'ANTICIPO'; concepto: string; forma: string }
@@ -141,6 +172,8 @@ interface DocumentoBase {
   avisos: string[];
   /** false = no se envía por la API; solo va en la plantilla Excel (ej. abonos a deuda). */
   envioAPI: boolean;
+  /** Posición (0, 1, 2…) de cada movimiento del reporte de caja que forma este documento: trazabilidad y control de duplicados. */
+  filasOrigen?: number[];
 }
 
 export interface FacturaWO extends DocumentoBase {
@@ -170,23 +203,62 @@ export interface ExcepcionWO extends DocumentoBase { motivo: string }
 
 export interface ControlRevisoria { control: string; ok: boolean; detalle: string }
 
+/**
+ * Un movimiento del reporte de caja que NO entró en la plantilla de facturas ni en la de recibos
+ * y que hay que montar a mano en World Office (antes «excepción»). Todo sale del reporte original.
+ */
+export interface MovimientoManual {
+  /** Clasificación para agrupar el trabajo manual (Transferencias facturación, Anticipo descuento, …). */
+  tipo: string;
+  fecha: string;
+  fechaRegistro: string;
+  documento: string;
+  prefijo: string;
+  numero: number | null;
+  empresa: string;
+  cliente: string;
+  nombre: string;
+  entidad: string;
+  /** Forma de pago tal como viene en el reporte de caja. */
+  formaPago: string;
+  valor: number;
+  estado: string;
+  /** ITEMS del reporte: el concepto / servicio original. */
+  concepto: string;
+  /** Facturas que abona (recibos RCR-A / RCL-A), separadas por coma. */
+  facturasAbonadas: string;
+  /** Por qué no entró en la plantilla (motivo técnico del aplicativo). */
+  motivo: string;
+  /** El mismo motivo explicado en palabras sencillas. */
+  explicacion: string;
+  /** Posición del movimiento en el reporte de caja cargado (0, 1, 2…). */
+  fila: number;
+  /** Movimientos en $0 del mismo documento que se resumen en este renglón (no tienen nada que montar). */
+  filasEnCero: number[];
+}
+
 export interface PreparacionWO {
   facturas: FacturaWO[];
   recibos: ReciboWO[];
   excluidos: ExcluidoWO[];
   excepciones: ExcepcionWO[];
+  /** Movimientos de las excepciones, uno por fila del reporte, para montarlos a mano en World Office. */
+  montajeManual: MovimientoManual[];
   totalCaja: number;
   movimientos: number;
   controles: ControlRevisoria[];
   porEmpresaForma: Record<string, number>;
 }
 
-export interface EntidadCatalogo { id: number | string; [k: string]: unknown }
+/** Registro de un catálogo o consulta de World Office. En la API V2 no hay id: se identifica por código / prefijo / nombre. */
+export interface EntidadCatalogo { id?: number | string; [k: string]: unknown }
 
 export interface CatalogosWO {
   empresas: Record<string, EntidadCatalogo>;
-  prefijos: { FV: Record<string, EntidadCatalogo>; RC: Record<string, EntidadCatalogo> };
+  /** NC = notas de contabilidad (AP, APL, AE, AEL, APR, APLR…), usadas por la pestaña «Notas contables». */
+  prefijos: { FV: Record<string, EntidadCatalogo>; RC: Record<string, EntidadCatalogo>; NC: Record<string, EntidadCatalogo> };
   formasVenta: Record<string, EntidadCatalogo>;
+  /** Solo V1: en la API V2 los renglones contables no llevan forma de pago (queda vacío). */
   formasContables: Record<string, EntidadCatalogo>;
   monedas: Record<string, EntidadCatalogo>;
   bodegas: Record<string, EntidadCatalogo>;
@@ -196,7 +268,7 @@ export interface CatalogosWO {
 
 export interface FilaBitacora {
   documento: string;
-  tipo: 'FV' | 'RC';
+  tipo: 'FV' | 'RC' | 'NC';
   valor: number;
   estado: string;
   idWO: string | number;
@@ -222,7 +294,13 @@ export interface RegistroHistorialWO {
 }
 
 export interface OpcionesEnvio {
+  /** Solo V1. En la API V2 World Office asigna el número y este valor se ignora. */
   conservarNumero: boolean;
+  /**
+   * Factura solo con los campos obligatorios de POST /documentos-venta (V2) más el concepto
+   * (sin moneda, TRM, descuento ni concepto del renglón). Sirve para aislar un error de World Office.
+   */
+  basico?: boolean;
   contabilizar: boolean;
   verificarDuplicados: boolean;
 }

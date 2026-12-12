@@ -50,13 +50,14 @@ explícito de la integración con World Office: *"Las credenciales, API Keys o t
 deben permanecer en el backend/variables de entorno y nunca quedar expuestos en el frontend."*
 Confirmar este cambio con el responsable del repositorio (CODEOWNERS) antes de fusionar.
 
-- **Backend:** `api/worldoffice.js` (función serverless de Vercel). Es el único que habla con
-  `https://api.worldoffice.cloud/api/v1`, con el encabezado `Authorization: WO <WO_API_TOKEN>`.
+- **Backend:** `api/worldoffice.js` (función serverless de Vercel). Es el único que habla con World Office.
+  Desde el paso 23 (2026-12) usa la **API V2**: `https://apiplus.worldoffice.cloud/api/externa/v2`, con el
+  encabezado `Authorization: <WO_API_TOKEN>` (sin prefijo). Ver «Migración a la API V2» al final.
   Solo permite una lista blanca de rutas (lecturas de catálogos/consultas y creación, contabilización
   y anulación de facturas y documentos contables). Se eliminó el reenvío directo `/wo/*` de
   `vercel.json` y `proxy.conf.json`: el navegador ya no puede llamar a World Office por su cuenta.
 - **Variables de entorno (Vercel › Settings › Environment Variables):**
-  - `WO_API_TOKEN` — token generado en World Office › Configuración › Configuración General › API.
+  - `WO_API_TOKEN` — token de la API V2, generado en World Office › Configuración › API.
   - `APP_ACCESS_KEY` — clave que escribe la persona en la página para poder usar el backend.
   - Opcionales `KV_REST_API_URL` / `KV_REST_API_TOKEN` (Upstash / Vercel KV): historial compartido de
     envíos y bloqueo anti-duplicados del lado del servidor. Sin ellas, el historial queda solo en el
@@ -74,6 +75,27 @@ Confirmar este cambio con el responsable del repositorio (CODEOWNERS) antes de f
   (`core/utils/world-office-plantillas.util.ts`) para cargarlos a mano en World Office, y la API crea
   los documentos uno por uno. Los abonos a deuda (`RCR-A`/`RCL-A`) van solo por plantilla mientras
   `WO_CONFIG.recibosDeudaPorAPI = false` (requieren cruce de cartera).
+
+## Pacientes nuevos (terceros) antes de enviar a World Office (2026-10-15)
+
+- Cada cliente de los documentos (ID. TERCERO del reporte de caja) debe existir como tercero en World
+  Office. «Revisar pacientes nuevos» (y automáticamente antes de «Simular envío» / «Enviar») lo busca con
+  `GET /terceros/identificacion/{id}` a través de `/api/worldoffice` (ruta ya permitida en el backend).
+- Los que no existen se muestran en la sección «Pacientes nuevos». El reporte de caja solo trae
+  identificación y nombre: el nombre se divide en nombres/apellidos (con aviso si tiene 3 palabras) y la
+  persona completa en pantalla ciudad, dirección, teléfono y correo, que la plantilla exige.
+- «⬇ Plantilla de terceros» llena la plantilla OFICIAL `public/plantillas-wo/PlantillaTerceros.xlsx`
+  (hoja «Importación Terceros», encabezados en la fila 2) solo con los pacientes completos
+  (`core/utils/world-office-terceros.util.ts`). Se importa a mano en World Office; no se usa ningún
+  endpoint de creación de terceros.
+- Valores fijos (tipo de tercero, tipo de contribuyente, tipo de dirección, ciudad por defecto) en
+  `WO_CONFIG.terceros`; deben escribirse igual que en la hoja oculta LISTAS de la plantilla.
+- Mientras un paciente no exista, sus documentos salen como «FALTA EN WO» y no se crean.
+- Dirección, teléfono y correo se llenan solos subiendo uno o varios «Reporte Cabecera Facturación» de
+  Medifolios (`core/utils/cabecera-facturacion.util.ts`): columnas ID. TERCERO, DIR. TERCERO, TEL. TERCERO y
+  EMAIL TERCERO; por paciente se toma el dato más reciente no vacío. Solo llena campos vacíos. Son datos
+  personales: se leen en el navegador, viven en memoria y se borran con «Quitar cabecera» o al cerrar sesión de
+  World Office. La cabecera no trae ciudad.
 
 ## Arquitectura
 
@@ -152,8 +174,8 @@ para no migrar funcionalidad fantasma.
    aquí reproduce la lógica tal cual estaba en index.html, pero esa lógica en sí nunca se probó
    contra la API real de World Office (solo contra una API simulada). Configurar `WO_API_TOKEN` y
    `APP_ACCESS_KEY` en Vercel → "Conectar" con la clave → revisar catálogos en rojo → "Simular" →
-   enviar 2-3 documentos. Confirmar con contabilidad los códigos WO de los prefijos `RCR-A`/`RCL-A`
-   (`WO_CONFIG.prefijoWO`, la plantilla admite máximo 4 caracteres) y las cuentas de los recibos.
+   enviar 2-3 documentos. Los prefijos `RCR-A`/`RCL-A` se llaman `RCRA`/`RCLA` en World Office
+   (`WO_CONFIG.prefijoWO`, confirmado 2026-10-19). Falta confirmar con contabilidad las cuentas de los recibos.
 4. **Desplegar en Vercel** — `vercel.json` ya existe en esta carpeta, pero como el proyecto vive en
    `LILIAN/rehabilitar-angular/` y `LILIAN/` tiene su propio `vercel.json` (el del index.html en
    producción), el proyecto de Vercel para Angular debe tener **Root Directory =
@@ -232,3 +254,118 @@ Notas de `vercel.json` (diferencias con el de `LILIAN/vercel.json` del index.htm
   usuario la movió de vuelta dentro (2026-10-07). `index.html`/`vercel.json`/`CLAUDE.md` siguen en
   la raíz de `LILIAN/`, como archivos hermanos de esta carpeta — no se tocan ni se referencian desde
   aquí, así que la ubicación relativa no afecta nada del código.
+
+## Notas contables (asume paciente / asume entidad) — pestaña «Notas contables»
+
+- Página `pages/notas-contables`, ruta `/notas-contables` (con `authGuard`), ítem «Notas contables» en el menú.
+- **Desde la agenda** (solo citas CUMPLIDAS, valores de la REFERENCIA «TAR · PAC · ENT» o «PART»): `AP`/`APL` (Débito 13990501,
+  Crédito 4255990x) y `AE`/`AEL` (Débito 13990502, Crédito 4250990x). Lilian = PUNTO ATENCION «LILIAN ARRAZOLA».
+- **Desde el diario de caja**: `APR`/`APLR` = reversión de asume paciente (Débito 4255990x, Crédito 13990501), una línea por factura
+  R/COPG (Rehabilitar) o COPL/LA (Lilian) facturada, con lo que pagó el paciente (sin pagos de entidad, anticipo copago, sin valor ni ajustes).
+- `AER`/`AELR` (reversión de asume entidad): pendientes, falta la regla de contabilidad.
+- Reglas en `core/utils/notas-contables.util.ts`; plantilla oficial `public/plantillas-wo/PlantillaNotasDeContabilidad.xlsx`
+  llenada por `core/utils/world-office-notas.util.ts` (encabezados verificados, lista «Forma de Pago» y firma «NC» conservadas).
+- Verificado contra las notas ya cargadas en World Office: NC APL jun–sep (42 notas) idéntica salvo el centro «MedPlus» → «Med plus»
+  (nombre de la tabla C COSTOS); NC APR may–sep (103 notas) con el mismo contenido salvo 5 facturas que la nota manual no incluyó
+  y 2 líneas con centro distinto.
+- La numeración sugerida sigue las últimas notas (APL 405, APR 433) y se recuerda en este navegador; «Ya la cargué» avanza el consecutivo.
+- Pacientes nuevos: reutiliza la revisión de terceros y la plantilla de terceros de World Office (tercero de cada línea = paciente).
+- «⬇ Plantilla de notas completa»: un solo PlantillaNotasDeContabilidad con todos los prefijos generados (para revisar en Excel o cargar de una vez).
+- Envío por API (Simular / Enviar a World Office): `POST /contabilidad/crearDocContable` con `documentoTipo: 'NC'` (el mismo servicio de los
+  recibos, ya en la lista blanca de api/worldoffice.js; no se agregó ningún endpoint). Prefijos NC leídos del catálogo, control de duplicados
+  por «NOTA|EMPRESA|PREFIJO-NÚMERO» en el servidor y por `listarDocContable`, bitácora propia y la numeración avanza con lo creado.
+
+## Correcciones del prompt maestro (paso 22)
+
+- **Diferencia no conciliada:** salía en 0 porque los documentos **anulados** (ESTADO = A) se sumaban como anticipo / pago /
+  crédito y tapaban la diferencia real. Ahora no suman (siguen en «Total reporte de caja», como en el reporte), la resta se
+  redondea a centavos y hay estado explícito: CUADRA, PENDIENTE, EXCEDENTE o SIN MOVIMIENTOS (`diferenciaNoConciliada`).
+- **Total asume paciente** (antes «Recaudo real (caja)», que mezclaba anticipos recibidos y pagos de entidad) = pago del día +
+  anticipo descuento + crédito deuda, sin anulados. Coincide con la regla «B1 Asume paciente» del consolidado de caja.
+- **Tarifario:** «TAR x PACIENTE y ENTIDAD z» dejaba PAC/ENT en 0; ahora se leen. «CORTESIA» = tarifa detectada 0/0/0.
+- **Registros anulados:** tabla con documento, fecha, fecha registro, paciente, forma de pago y valor en el Resumen y en el Excel.
+- **Paciente × servicio:** «Ver servicios» por paciente en Conciliar (agrupa por documento de identidad, con control de totales)
+  y búsqueda por paciente / documento / servicio en «Por servicio».
+- **Ciudad automática:** solo si la dirección termina con el nombre exacto de una ciudad de la lista de World Office; queda aviso para revisar.
+- **World Office:** estado «PENDIENTE DE CONFIRMAR» cuando el envío salió y no hubo respuesta (posible creación); el backend responde
+  504 en ese caso. El «ERROR 003» de facturas sigue pendiente de la respuesta de soporte de World Office.
+- Nombres: «Financiero (reporte de caja)», «Total venta (agenda)» (se conserva, a pedido del usuario), «Total asume paciente», «Total reporte de caja», «(Asume paciente)»
+  en pago del día / anticipo descuento / crédito deuda, «Facturado sin recaudo — crédito de deuda».
+- **Decisiones posteriores (paso 22 v3):** el resumen cuenta solo citas CUMPLIDAS; el asume paciente de caja se limita a facturas
+  R/COPG/COPL/LA de pacientes (sin RCL-A ni terceros con NIT) y se muestra cómo se compone el total del reporte (asume paciente +
+  abonos a deuda + anticipos recibidos + entidades + anulados + otros = total); la fecha/motivo de anulación sale de la cabecera de
+  facturación si se sube; «Por servicio» agrupa por servicio base (sin «(cédula nombre)», cola NUA ni tarifa).
+
+## Migración a la API V2 de World Office (paso 23, 2026-12-07)
+
+World Office deshabilitó la API V1 (`api.worldoffice.cloud/api/v1` responde 401). Contrato usado:
+OpenAPI «World Office API V2» 2.0, guardado en `docs/world-office-api-v2.json`. No se agregó ningún
+servicio que la app no usara antes; cada uno se cambió por su equivalente V2 documentado.
+
+| Uso en la app | V1 | V2 |
+|---|---|---|
+| Empresas | POST /empresas/listarEmpresas | GET /global/empresas (se envía su `prefijo`) |
+| Prefijos FV/RC/NC | POST /documentosTipos/listarPrefijoDocumento | GET /global/prefijos-documento?codigoDocumento= (se envía su `nombre`) |
+| Formas de pago FV | POST /formasDePago/listarFormaPagoDocumento | GET /global/formas-pago?codigoDocumento=FV (se envía su `codigo`) |
+| Formas de pago contables | POST /contabilidad/listarFormasPagoContable | — (los renglones contables V2 no llevan forma de pago) |
+| Monedas / bodegas / centros de costo | POST listar… | GET /global/monedas, /global/bodegas, /global/centros-costo (por `codigo`) |
+| Tercero | GET /terceros/identificacion/{id} | GET /terceros/{identificacion} (no existe = 422 código 1045) |
+| Inventario | GET /inventarios/consultaCodigo/{c} | GET /inventarios/{codigo} |
+| Cuenta contable | GET /cuentasContables/consultaCodigo/{c} | GET /documentos-contables/cuentas-contables/{RC\|NC} (listado completo, una vez) |
+| Crear factura | POST /documentos/crearDocumentoVenta | POST /documentos-venta (`tipoDocumento: FV`) |
+| Crear recibo / nota | POST /contabilidad/crearDocContable | POST /documentos-contables (`tipoDocumento: RC` o `NC`) |
+| Buscar duplicados | POST listarDocumentoVenta / listarDocContable | GET /documentos-venta y /documentos-contables (`busqueda` en concepto, `prefijo`+`numero`) |
+| Contabilizar FV | POST /documentos/contabilizarDocumento/{id} | POST /documentos-venta/{empresa}/FV/{prefijo}/{numero}/contabilizar |
+| Anular | POST …/anularDocumento/{id} | POST /documentos-venta\|documentos-contables/{empresa}/{tipo}/{prefijo}/{numero}/anular |
+
+Cambios de comportamiento que impone la V2 (decisiones tomadas, revisar con contabilidad):
+- **Número:** la V2 no permite fijarlo; World Office pone el consecutivo del prefijo. Se quitó la casilla
+  «Conservar el número». El documento de Medifolios va en el concepto de la factura («PAGO DEL DÍA R-16805»),
+  igual que ya iba en los recibos, porque la V2 no tiene prefijo/número externo al crear.
+- **Llave del documento:** ya no hay id; un documento se identifica por empresa/tipo/prefijo/número
+  (historial y bitácora guardan esa llave).
+- **Contabilización:** la V2 contabiliza la factura al crearla si no tiene advertencias; la app solo llama
+  «contabilizar» si no quedó contabilizada. Nunca se pide el envío a la DIAN (`senEnviarDian`): las facturas
+  R/COPG/COPL ya se emitieron electrónicamente desde Medifolios.
+- **Notas contables:** la V2 lleva un solo tercero (`terceroExterno`) y los renglones no tienen tercero propio.
+  Las notas con un paciente distinto por línea (AP, APL, APR…) quedan «SOLO PLANTILLA» y se cargan con
+  PlantillaNotasDeContabilidad. No se dividió la nota en varias para no cambiar la numeración sin aprobación.
+- **Recibos:** sin forma de pago en el renglón; el medio de pago queda en la cuenta débito (caja, banco).
+- **Errores:** el backend junta `code`/`message`/`details` (400, 401, 429, 500, 503) y
+  `error.encabezado`/`error.renglones` (422) con su código, más el `requestId` para soporte.
+- **Token rechazado:** si World Office responde 401, la app dice que el token fue rechazado (y ya no que la
+  clave de la app es incorrecta).
+- Pendiente de probar contra la cuenta real: catálogos, una factura y un recibo en modo Simular; luego uno real.
+
+## Recibos de abono que pagan varias facturas (paso 24, 2026-12-07)
+
+En el reporte de caja, un RCR-A / RCL-A que paga varias facturas trae UNA fila por forma de pago con el
+valor total y, en ITEMS, una línea «ABONO DOCUMENTO <prefijo>-<número>» por factura. El aplicativo tomaba
+solo la primera factura y le acreditaba el total. Ahora (`prepararDocumentos` en `world-office.util.ts`):
+- **Débito:** el total del recibo en un solo movimiento por forma de pago (una forma → un débito).
+- **Créditos:** uno por factura, cuenta 13050501, con su «Abona A» («FV COPG 1567»). El valor de cada uno
+  es lo que quedó a CRÉDITO-DEUDA en esa factura menos lo que ya le abonaron recibos anteriores del reporte.
+- Si falta el crédito de alguna factura o las facturas no suman el valor del recibo (abono parcial), el
+  recibo queda como excepción con el detalle: nunca se reparte en partes iguales ni se inventa un valor.
+- «Reporte de caja anterior» (opcional, página World Office): un reporte de caja de fechas pasadas solo
+  para leer esos créditos; no reemplaza el reporte cargado.
+- Control nuevo: «Abonos a deuda: un crédito por factura abonada». La plantilla no cambia: las filas
+  adicionales van en «Detalles Contables» con las mismas columnas.
+
+## Montaje manual en World Office (paso 25, 2026-12-07)
+
+Lo que antes se mostraba como «Excepciones» ahora es **Montaje manual**: los movimientos del reporte de caja
+que no entraron en la plantilla de facturas ni en la de recibos, para montarlos a mano en World Office.
+- `world-office-montaje.util.ts`: `movimientosMontajeManual()` arma un renglón por movimiento (fila del
+  reporte) de cada documento que no entró, DESPUÉS de las plantillas, y descarta toda fila que ya esté en
+  una FV o un RC. Los movimientos en $0 de un mismo documento se resumen en su renglón con valor.
+  `tipoMovimientoManual()` clasifica con la lista `REGLAS_TIPO_MANUAL` (para un tipo nuevo, una regla nueva;
+  lo que no coincide queda con su forma de pago original). `explicarMotivo()` dice en palabras sencillas por
+  qué no entró. `generarExcelMontajeManual()` crea «Montaje_Manual_World_Office_<fecha>.xlsx» con las hojas
+  «Montaje Manual», «Resumen» (por tipo y cuadre del reporte) y «No se cargan» (excluidos, referencia).
+- Cada documento guarda `filasOrigen` (qué filas del reporte lo forman). Control nuevo: «Cada movimiento en
+  un solo lugar (FV, RC, montaje manual o no se carga)»: ninguno repetido ni perdido.
+- Página World Office: sección «Montaje manual en World Office» con el resumen por tipo, el total, el botón
+  «DESCARGAR EXCEL DE MONTAJE MANUAL» y el detalle de por qué no entró cada movimiento. «⬇ Plantillas
+  oficiales» descarga también este Excel. Las plantillas oficiales de FV y RC no cambian.
+
